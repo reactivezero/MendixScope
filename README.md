@@ -57,7 +57,7 @@ MendixScope turns the knowledge of how the Mendix client/runtime (`/xas/`) proto
 Requires Docker (with Compose).
 
 ```bash
-git clone https://github.com/<your-org>/MendixScope.git
+git clone https://github.com/reactivezero/MendixScope.git
 cd MendixScope
 ./run.sh                 # build + start, waits until healthy
 # → open http://localhost:8780
