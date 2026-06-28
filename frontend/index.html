@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MendixScope — Mendix recon console · ReactiveZero</title>
+<link rel="icon" href="/favicon.ico" sizes="any" />
+<link rel="icon" type="image/png" href="/reactivezero-logo.png" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=Space+Mono:wght@400;700&display=swap" />
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+<div id="app">
+  <!-- ───────────────────────── sidebar ───────────────────────── -->
+  <aside class="sidebar">
+    <div class="brand">
+      <img class="logo" src="/reactivezero-logo.png" alt="ReactiveZero" />
+      <div>
+        <div class="brand-name">MendixScope</div>
+        <div class="brand-sub">by ReactiveZero</div>
+      </div>
+    </div>
+
+    <button class="btn btn-primary block" id="newScanBtn">+ New scan</button>
+
+    <div class="side-section">
+      <div class="side-head">Targets</div>
+      <div id="targetList" class="list"></div>
+    </div>
+
+    <div class="side-section grow">
+      <div class="side-head">Scan history</div>
+      <div id="scanList" class="list"></div>
+    </div>
+
+    <div class="side-foot">
+      <div class="foot-status"><span class="dot" id="healthDot"></span><span id="healthText">connecting…</span></div>
+      <a class="foot-credit" href="https://reactivezero.com" target="_blank" rel="noopener">© ReactiveZero · MendixScope</a>
+    </div>
+  </aside>
+
+  <!-- ───────────────────────── main ───────────────────────── -->
+  <main class="main">
+    <div class="authbar">⚠ Authorized testing only — use against systems you own or are explicitly permitted to assess.</div>
+
+    <!-- scan form -->
+    <section class="panel" id="formPanel">
+      <div class="panel-head"><h2>New scan</h2></div>
+      <div class="form-grid">
+        <label class="fld wide">
+          <span>Target base URL</span>
+          <input id="f_base" type="text" placeholder="https://app.example.com" autocomplete="off" />
+        </label>
+        <label class="fld">
+          <span>Username <i>(optional)</i></span>
+          <input id="f_user" type="text" placeholder="anonymous if blank" autocomplete="off" />
+        </label>
+        <label class="fld">
+          <span>Password <i>(optional)</i></span>
+          <input id="f_pass" type="password" placeholder="" autocomplete="off" />
+        </label>
+        <label class="fld sm"><span>Rows / entity</span><input id="f_rows" type="number" value="5" min="1" max="100" /></label>
+        <label class="fld chk"><input id="f_extract" type="checkbox" checked /><span>Extract data</span></label>
+        <label class="fld chk"><input id="f_services" type="checkbox" checked /><span>Spray services</span></label>
+        <label class="fld chk"><input id="f_debugger" type="checkbox" checked /><span>Debugger spray</span></label>
+        <label class="fld"><span>Extra services <i>(space-sep)</i></span><input id="f_xsvc" type="text" placeholder="Svc1 Svc2" /></label>
+        <label class="fld"><span>Extra entities <i>(space-sep)</i></span><input id="f_xent" type="text" placeholder="Mod.Order Mod.X" /></label>
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-primary" id="scanBtn">▶ Run scan</button>
+        <span id="scanState" class="muted"></span>
+      </div>
+    </section>
+
+    <!-- results -->
+    <section class="panel grow" id="resultPanel" hidden>
+      <div class="panel-head result-head">
+        <div>
+          <h2 id="r_title">—</h2>
+          <div class="sub" id="r_sub"></div>
+        </div>
+        <div class="sev-chips" id="r_sevchips"></div>
+      </div>
+
+      <nav class="tabs" id="tabs">
+        <button class="tab active" data-tab="console">Console</button>
+        <button class="tab" data-tab="findings">Findings <span class="cnt" id="c_findings"></span></button>
+        <button class="tab" data-tab="services">Services <span class="cnt" id="c_services"></span></button>
+        <button class="tab" data-tab="entities">Entities <span class="cnt" id="c_entities"></span></button>
+        <button class="tab" data-tab="microflows">Microflows <span class="cnt" id="c_microflows"></span></button>
+        <button class="tab" data-tab="deeplinks">Deeplinks <span class="cnt" id="c_deeplinks"></span></button>
+        <button class="tab" data-tab="debugger">Debugger</button>
+        <button class="tab" data-tab="handlers">Surface</button>
+        <button class="tab" data-tab="raw">Raw</button>
+      </nav>
+
+      <div class="tabwrap">
+        <div class="tabpane active" data-pane="console"><div id="console" class="console"></div></div>
+        <div class="tabpane" data-pane="findings"><div id="findings"></div></div>
+        <div class="tabpane" data-pane="services"><div id="services"></div></div>
+        <div class="tabpane" data-pane="entities"><div id="entities"></div></div>
+        <div class="tabpane" data-pane="microflows"><div id="microflows"></div></div>
+        <div class="tabpane" data-pane="deeplinks"><div id="deeplinks"></div></div>
+        <div class="tabpane" data-pane="debugger"><div id="debuggerPane"></div></div>
+        <div class="tabpane" data-pane="handlers"><div id="handlers"></div></div>
+        <div class="tabpane" data-pane="raw"><pre id="raw" class="raw"></pre></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- microflow execute modal -->
+<div class="modal-bg" id="execModal" hidden>
+  <div class="modal">
+    <div class="modal-head"><h3>Invoke microflow</h3><button class="x" id="execClose">✕</button></div>
+    <div class="modal-body">
+      <p class="warn-text">⚠ <b>executeaction</b> runs server-side application logic and <b>may modify data</b>.
+        Only proceed on systems you are authorized to test.</p>
+      <label class="fld wide"><span>Action hash</span><input id="ex_hash" type="text" /></label>
+      <div class="row2">
+        <label class="fld"><span>applyto</span>
+          <select id="ex_applyto"><option value="none">none (parameterless)</option><option value="selection">selection</option></select>
+        </label>
+        <label class="fld"><span>guids <i>(comma-sep, for selection)</i></span><input id="ex_guids" type="text" placeholder="" /></label>
+      </div>
+      <label class="fld chk armed"><input id="ex_armed" type="checkbox" /><span>I am authorized — arm execution</span></label>
+      <div class="modal-actions">
+        <button class="btn btn-danger" id="ex_run" disabled>Execute</button>
+        <span id="ex_state" class="muted"></span>
+      </div>
+      <pre id="ex_out" class="raw" hidden></pre>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

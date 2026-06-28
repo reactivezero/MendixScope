@@ -1,0 +1,10 @@
+services:
+  mendixscope:
+    build: .
+    image: mendixscope:latest
+    container_name: mendixscope
+    ports:
+      - "${PORT:-8780}:8000"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
