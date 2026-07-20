@@ -37,8 +37,12 @@ MendixScope turns the knowledge of how the Mendix client/runtime (`/xas/`) proto
 - **Callable-microflow intelligence** — parses the bootstrap microflow map into parameterless (directly invocable) and parameterized groups.
 - **DeepLink enumeration** — discovers deeplinks and `AllowGuests` anonymous entry points.
 - **Microflow debugger** — detects a mounted `/debugger/` and brute-forces its password from the **built-in list or your own wordlist**, with a reject-oracle pre-check to avoid false positives.
-- **Live primitives** — invoke a microflow (`executeaction`) or run a `retrieve_by_xpath` in a guest or authenticated session to confirm impact.
-- **Streaming console + history** — server-sent events drive a live log; every scan is persisted to SQLite and replayable.
+- **Live primitives** — invoke a microflow (`executeaction`) or run a `retrieve_by_xpath` in a guest or authenticated session to confirm impact; sessions **auto-refresh and retry** on expiry, and the invoke dialog **suggests object GUIDs with human-readable labels** for parameterized microflows.
+- **Access-compare audit** — enumerate entity access across several identities (users, guest, and/or SSO cookies) side by side and flag every entity whose access **diverges** across roles. Optional **deep** mode records the readable *attribute set* per identity; a non-committing **create-access probe** surfaces write reach.
+- **Retest diff** — compare any two scans of a target to see resolved vs newly-opened findings, entity read-access deltas, service-exposure changes and debugger-status changes — verify a client actually fixed what you reported.
+- **Excel reporting** — one-click `.xlsx` export of the entity read-access map, a full multi-sheet **assessment report** (summary, findings, attack surface, services, deeplinks, headers) and the compare matrix (with **Divergences** and **Attributes** sheets).
+- **Flexible auth & transport** — authenticate with credentials **or a session cookie / custom headers** (SSO / auth-proxy), route every request through an **HTTP or SOCKS5 proxy** (Burp, Tor, a pivot), and **throttle** with a global request delay to stay under WAF / lockout thresholds.
+- **Streaming console + history** — server-sent events drive a live log; every scan and access-compare is persisted to SQLite and replayable.
 
 ## Screenshots
 
@@ -63,7 +67,9 @@ cd MendixScope
 # → open http://localhost:8780
 ```
 
-`run.sh` helpers: `./run.sh down` (stop), `./run.sh logs` (follow), `./run.sh rebuild` (clean rebuild), `PORT=9000 ./run.sh` (custom port).
+On every `./run.sh` (and `./run.sh rebuild`) the launcher first **fast-forwards the checkout to the latest committed version** and rebuilds from it, so you always run the newest code. It's non-destructive: it skips the pull when the branch has no upstream, you're offline, your history has diverged, or you have uncommitted local changes. Set `NO_UPDATE=1 ./run.sh` to pin the current version.
+
+`run.sh` helpers: `./run.sh down` (stop), `./run.sh logs` (follow), `./run.sh rebuild` (clean rebuild), `PORT=9000 ./run.sh` (custom port), `NO_UPDATE=1 ./run.sh` (skip auto-update).
 
 Or with Compose directly:
 
@@ -73,21 +79,25 @@ docker compose up -d --build
 
 ## Usage
 
-1. Open `http://localhost:8780` and enter a target base URL (optionally a username/password for authenticated tests).
+1. Open `http://localhost:8780` and enter a target base URL (optionally a username/password, or a session cookie / custom headers for SSO). Set a **proxy** and **request delay** in the sidebar to route/throttle all traffic.
 2. Choose options — row count, data extraction, service spraying, debugger spray, extra service/entity names.
-3. **Run scan** — watch the streaming console; results populate the Findings, Services, Entities, Microflows, Deeplinks, Debugger and Surface tabs.
-4. Use the live tools (entity click-to-retrieve, the Microflows tab's invoke action, the Debugger brute-force panel) to verify findings — behind explicit "arm" confirmations for state-changing actions.
+3. **Run scan** — watch the streaming console; results populate the Findings, Services, Entities, Microflows, Deeplinks, Debugger, Surface and Retest tabs.
+4. Use the live tools (entity click-to-retrieve, the Microflows tab's invoke action with GUID suggestions, the Debugger brute-force panel) to verify findings — behind explicit "arm" confirmations for state-changing actions.
+5. **Compare access** — add several identities (credentials, guest, and/or SSO cookies) and enumerate their entity access side by side; the matrix flags where access diverges. Enable *deep* for per-attribute access or *probe create* for write reach.
+6. **Retest** — after a fix, re-scan the target and open the **Retest** tab to diff against the earlier scan.
+7. **Export** — download the entity read-access map, a full assessment report, or the access-compare matrix as `.xlsx` for evidence / handover.
 
 ## Architecture
 
 | Layer | Stack |
 |---|---|
-| Backend | Python 3.12 · FastAPI · httpx (async) · SQLite (stdlib) |
+| Backend | Python 3.12 · FastAPI · httpx (async, `[socks]`) · openpyxl · SQLite (stdlib) |
 | Frontend | Vanilla JS · server-sent events · no build step |
-| Delivery | Single Docker image · Uvicorn |
+| Delivery | Single Docker image · Uvicorn · self-updating launcher |
 
 ```
-backend/   recon engine (recon.py), FastAPI app (main.py), persistence (db.py)
+backend/   recon engine (recon.py), FastAPI app (main.py), persistence (db.py),
+           Excel export (xlsx.py), scan-to-scan diff (diffing.py)
 frontend/  single-page console (index.html, app.js, styles.css)
 ```
 

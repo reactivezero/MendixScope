@@ -24,6 +24,14 @@
     </div>
 
     <button class="btn btn-primary block" id="newScanBtn">+ New scan</button>
+    <button class="btn block" id="newCompareBtn">🛡 Compare access</button>
+
+    <div class="side-section">
+      <div class="side-head">Proxy <i>(optional · all requests)</i></div>
+      <input id="g_proxy" class="proxy-input" type="text" placeholder="http://127.0.0.1:8080 · socks5://…" autocomplete="off" />
+      <div class="side-head" style="margin-top:9px">Request delay <i>(ms · throttle all requests)</i></div>
+      <input id="g_delay" class="proxy-input" type="number" min="0" step="50" placeholder="0" autocomplete="off" />
+    </div>
 
     <div class="side-section">
       <div class="side-head">Targets</div>
@@ -33,6 +41,11 @@
     <div class="side-section grow">
       <div class="side-head">Scan history</div>
       <div id="scanList" class="list"></div>
+    </div>
+
+    <div class="side-section" id="compareSection">
+      <div class="side-head">Access compares</div>
+      <div id="compareList" class="list compact"></div>
     </div>
 
     <div class="side-foot">
@@ -67,6 +80,10 @@
         <label class="fld chk"><input id="f_debugger" type="checkbox" checked /><span>Debugger spray</span></label>
         <label class="fld"><span>Extra services <i>(space-sep)</i></span><input id="f_xsvc" type="text" placeholder="Svc1 Svc2" /></label>
         <label class="fld"><span>Extra entities <i>(space-sep)</i></span><input id="f_xent" type="text" placeholder="Mod.Order Mod.X" /></label>
+        <label class="fld wide"><span>Session cookie <i>(optional · SSO/auth-proxy — used instead of login)</i></span>
+          <input id="f_cookie" type="text" placeholder="XASSESSIONID=…; XASID=…" autocomplete="off" /></label>
+        <label class="fld wide"><span>Custom headers <i>(optional · one per line — Name: value)</i></span>
+          <textarea id="f_headers" rows="2" spellcheck="false" placeholder="Authorization: Bearer …"></textarea></label>
       </div>
       <div class="form-actions">
         <button class="btn btn-primary" id="scanBtn">▶ Run scan</button>
@@ -81,7 +98,10 @@
           <h2 id="r_title">—</h2>
           <div class="sub" id="r_sub"></div>
         </div>
-        <div class="sev-chips" id="r_sevchips"></div>
+        <div class="result-head-right">
+          <div class="sev-chips" id="r_sevchips"></div>
+          <div id="r_actions" class="card-actions"></div>
+        </div>
       </div>
 
       <nav class="tabs" id="tabs">
@@ -93,6 +113,7 @@
         <button class="tab" data-tab="deeplinks">Deeplinks <span class="cnt" id="c_deeplinks"></span></button>
         <button class="tab" data-tab="debugger">Debugger</button>
         <button class="tab" data-tab="handlers">Surface</button>
+        <button class="tab" data-tab="diff">Retest</button>
         <button class="tab" data-tab="raw">Raw</button>
       </nav>
 
@@ -105,7 +126,47 @@
         <div class="tabpane" data-pane="deeplinks"><div id="deeplinks"></div></div>
         <div class="tabpane" data-pane="debugger"><div id="debuggerPane"></div></div>
         <div class="tabpane" data-pane="handlers"><div id="handlers"></div></div>
+        <div class="tabpane" data-pane="diff"><div id="diffPane"></div></div>
         <div class="tabpane" data-pane="raw"><pre id="raw" class="raw"></pre></div>
+      </div>
+    </section>
+
+    <!-- access compare form -->
+    <section class="panel" id="cmpFormPanel" hidden>
+      <div class="panel-head"><h2>Access compare</h2></div>
+      <p class="muted" style="margin:-4px 0 12px">
+        Enumerate read access to a set of entities under several credentials (and/or guest), side by side —
+        surfaces role over-reach and inconsistent authorization rules.
+      </p>
+      <div class="form-grid">
+        <label class="fld wide"><span>Target base URL</span>
+          <input id="c_base" type="text" placeholder="https://app.example.com" autocomplete="off" /></label>
+        <label class="fld wide"><span>Entities <i>(one per line or space-sep · blank = built-in defaults)</i></span>
+          <textarea id="c_entities" rows="3" spellcheck="false" placeholder="System.User&#10;Administration.Account&#10;MyModule.Order"></textarea></label>
+        <label class="fld chk"><input id="c_deep" type="checkbox" /><span>Deep — per-attribute access</span></label>
+        <label class="fld chk"><input id="c_probe" type="checkbox" /><span>Probe create access <i>(non-committing)</i></span></label>
+      </div>
+      <div class="side-head" style="margin-top:16px">Identities to compare</div>
+      <div id="identityRows"></div>
+      <button class="btn tiny" id="addIdentityBtn" type="button">+ Add identity</button>
+      <div class="form-actions">
+        <button class="btn btn-primary" id="cmpRunBtn">▶ Run compare</button>
+        <span id="cmpState" class="muted"></span>
+      </div>
+    </section>
+
+    <!-- access compare results -->
+    <section class="panel grow" id="cmpResultPanel" hidden>
+      <div class="panel-head result-head">
+        <div>
+          <h2 id="cmp_title">—</h2>
+          <div class="sub" id="cmp_sub"></div>
+        </div>
+        <div id="cmp_actions"></div>
+      </div>
+      <div class="tabwrap">
+        <div id="cmpConsole" class="console" style="margin-bottom:12px"></div>
+        <div id="cmpMatrix"></div>
       </div>
     </section>
   </main>
@@ -124,6 +185,14 @@
           <select id="ex_applyto"><option value="none">none (parameterless)</option><option value="selection">selection</option></select>
         </label>
         <label class="fld"><span>guids <i>(comma-sep, for selection)</i></span><input id="ex_guids" type="text" placeholder="" /></label>
+      </div>
+      <div id="ex_candbox" hidden>
+        <div class="row2">
+          <label class="fld"><span>Candidate entity <i>(to suggest guids)</i></span><input id="ex_entity" type="text" placeholder="Module.Entity" /></label>
+          <div class="fld" style="justify-content:flex-end"><button class="btn tiny" id="ex_loadcands" type="button">⤓ Suggest guids</button></div>
+        </div>
+        <div id="ex_cands" class="cand-list" hidden></div>
+        <div id="ex_candstate" class="muted" style="font-size:12px"></div>
       </div>
       <label class="fld chk armed"><input id="ex_armed" type="checkbox" /><span>I am authorized — arm execution</span></label>
       <div class="modal-actions">

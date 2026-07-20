@@ -76,6 +76,93 @@ PII_RE = re.compile(
     r"naam|mail|tele|phone|postcode|adres|street|city|kenteken|code|user|pass|name|email|id",
     re.I,
 )
+# attribute-name preferences for turning an object into a human-readable GUID label
+LABEL_ATTR_PRIORITY = [
+    "name", "title", "fullname", "displayname", "label", "description", "subject",
+    "caption", "reference", "number", "code", "email", "username", "login",
+]
+
+
+class Throttle:
+    """Shared min-interval limiter installed as an httpx request event-hook.
+
+    Spaces the *start* of every request through the clients it is attached to by
+    at least `delay` seconds — a global rate limit to stay under WAF/lockout
+    thresholds during authorized testing. delay<=0 is a no-op.
+    """
+
+    def __init__(self, delay: float = 0.0):
+        try:
+            self.delay = max(0.0, float(delay or 0))
+        except (TypeError, ValueError):
+            self.delay = 0.0
+        self._lock = asyncio.Lock()
+        self._next = 0.0
+
+    async def __call__(self, request):  # httpx async request hook
+        if self.delay <= 0:
+            return
+        async with self._lock:
+            loop = asyncio.get_event_loop()
+            wait = self._next - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._next = loop.time() + self.delay
+
+
+def _auth_headers(cookie: str | None = None, headers: dict | None = None) -> dict:
+    """Base client headers: UA + optional custom headers + optional raw Cookie.
+
+    `headers` lets an operator attach Authorization / custom auth-proxy headers;
+    `cookie` attaches a pre-authenticated session cookie so a target behind SSO
+    can be assessed without a username/password login.
+    """
+    h = {"User-Agent": UA}
+    for k, v in (headers or {}).items():
+        if k and v is not None and str(k).lower() != "user-agent":
+            h[str(k)] = str(v)
+    if cookie and str(cookie).strip():
+        h["Cookie"] = str(cookie).strip()
+    return h
+
+
+def make_client(proxy=None, base_headers=None, throttle: Throttle | None = None,
+                timeout: float = 12) -> httpx.AsyncClient:
+    hooks = {"request": [throttle]} if (throttle and throttle.delay > 0) else None
+    return httpx.AsyncClient(verify=False, timeout=timeout, follow_redirects=False,
+                             headers=base_headers or {"User-Agent": UA}, proxy=proxy,
+                             event_hooks=hooks)
+
+
+def _is_session_error(status: int, body) -> bool:
+    """True when a live /xas/ response signals an expired / invalid session.
+
+    Mendix answers a lapsed session with 401, or a runtime exception whose text
+    mentions the session/login. Used to trigger a single transparent re-login.
+    """
+    if status == 401:
+        return True
+    blob = ""
+    if isinstance(body, dict):
+        blob = json.dumps(body).lower()
+    elif isinstance(body, str):
+        blob = body.lower()
+    if "session" in blob and any(w in blob for w in ("invalid", "expired", "no longer", "not logged", "login")):
+        return True
+    return False
+
+
+def _pick_label(attrs: dict) -> str:
+    """Best human-readable one-liner for an object, for GUID-suggestion menus."""
+    low = [(k, k.lower(), v) for k, v in (attrs or {}).items()]
+    for want in LABEL_ATTR_PRIORITY:
+        for k, lk, v in low:
+            if want in lk and v not in (None, "", []):
+                return f"{k}={v}"
+    for k, lk, v in low:  # any populated scalar
+        if isinstance(v, (str, int, float)) and str(v).strip():
+            return f"{k}={v}"
+    return ""
 
 
 def _svc_transforms(name: str) -> list[str]:
@@ -103,6 +190,13 @@ class MendixRecon:
         self.do_debugger = bool(opt.get("debugger", True))
         self.extra_services = (opt.get("extra_services") or "").split()
         self.extra_entities = (opt.get("extra_entities") or "").split()
+        self.proxy = opt.get("proxy") or None
+        self.cookie = opt.get("cookie") or None
+        self.custom_headers = opt.get("headers") or None
+        self.extra_headers = _auth_headers(self.cookie, self.custom_headers)
+        self.throttle = Throttle(opt.get("delay") or 0)
+        # authenticated either by credentials OR by a supplied cookie / auth header
+        self.has_auth = bool(self.user or self.cookie or self.custom_headers)
 
         # accumulated structured result (persisted)
         self.result: dict[str, Any] = {
@@ -135,6 +229,10 @@ class MendixRecon:
         return {"type": "result", "key": key, "value": value}
 
     # ----------------------------- HTTP helpers ----------------------------- #
+    def _client(self, timeout: float = 12) -> httpx.AsyncClient:
+        """A client carrying this engine's proxy, auth headers/cookie and throttle."""
+        return make_client(self.proxy, dict(self.extra_headers), self.throttle, timeout)
+
     async def _code(self, client: httpx.AsyncClient, path: str, method="GET", **kw) -> int:
         try:
             r = await client.request(method, self.base + path, **kw)
@@ -230,15 +328,14 @@ class MendixRecon:
     # =========================== main run loop ============================== #
     async def run(self):
         yield {"type": "start", "target": self.base, "auth": self.user or "none"}
-        async with httpx.AsyncClient(verify=False, timeout=12, follow_redirects=False,
-                                     headers={"User-Agent": UA}) as client:
+        async with self._client() as client:
             async for e in self.s1_fingerprint(client): yield e
             async for e in self.s2_headers(client): yield e
             async for e in self.s3_handlers(client): yield e
             async for e in self.s4_files(client): yield e
             async for e in self.s5_guest(client): yield e
             async for e in self.s6_unauth(client): yield e
-            if self.user:
+            if self.has_auth:
                 async for e in self.s7_auth(client): yield e
             if self.do_services:
                 async for e in self.s8_services(client): yield e
@@ -337,7 +434,7 @@ class MendixRecon:
 
     async def s5_guest(self, client):
         yield self.ev("section", "5. Guest / anonymous access (roles[] in bootstrap)", section="guest")
-        gc = httpx.AsyncClient(verify=False, timeout=12, follow_redirects=False, headers={"User-Agent": UA})
+        gc = self._client()
         try:
             r = await self._xas(gc, {"action": "get_session_data", "params": {"preferredLanguages": ["en_US"]}})
             if r is None:
@@ -396,16 +493,18 @@ class MendixRecon:
             yield self.finding("high", f"unauth retrieve_by_xpath -> {c} (expected 401!)", "", "guest")
 
     async def s7_auth(self, client):
-        yield self.ev("section", f"7. Authenticated session & CSRF tests (user={self.user})", section="auth")
-        sess = await self.establish_session(self.user, self.pw)
+        who = self.user or ("cookie/header" if (self.cookie or self.custom_headers) else "none")
+        yield self.ev("section", f"7. Authenticated session & CSRF tests (auth={who})", section="auth")
+        sess = await self._auth_session()
         if not sess:
-            yield self.finding("info", "Login failed — skipping authenticated tests", "", "auth"); return
+            yield self.finding("info", "Auth failed — skipping authenticated tests "
+                               "(bad credentials / expired cookie?)", "", "auth"); return
         cookies, csrf, boot = sess
         self.auth_boot = boot
         self.auth_csrf = csrf
         self.auth_cookies = cookies
         self._harvest(boot)
-        yield self.ev("ok", f"login -> 200 ; roles={boot.get('roles')}", "auth")
+        yield self.ev("ok", f"auth -> 200 ; roles={boot.get('roles')}", "auth")
         # CSRF matrix
         act = {"action": "retrieve_by_xpath",
                "params": {"xpath": "//System.User", "schema": {"offset": 0, "amount": 1, "sort": [], "attributes": {}}}}
@@ -518,8 +617,9 @@ class MendixRecon:
     async def s9_entities(self, client):
         yield self.ev("section", "9. Authorization / entity read-access", section="entities")
         # pick the strongest available session for reads
-        if self.user and getattr(self, "auth_cookies", None):
-            cookies, csrf, boot, label = self.auth_cookies, self.auth_csrf, self.auth_boot, f"user '{self.user}'"
+        if getattr(self, "auth_cookies", None):
+            cookies, csrf, boot = self.auth_cookies, self.auth_csrf, self.auth_boot
+            label = f"user '{self.user}'" if self.user else "cookie/header auth"
         elif self.guest_enabled and getattr(self, "guest_cookies", None):
             cookies, csrf, boot, label = self.guest_cookies, self.guest_csrf, self.guest_boot, "guest/anonymous"
         else:
@@ -537,7 +637,7 @@ class MendixRecon:
             else:
                 access = f"READ({cnt})"
                 readable.append(e)
-                if e in ("System.User", "Administration.Account", "System.FileDocument", "System.Session") and not self.user:
+                if e in ("System.User", "Administration.Account", "System.FileDocument", "System.Session") and not self.has_auth:
                     access = f"OVER-BROAD({cnt})"
                     yield self.finding("high", f"guest can read {e} ({cnt} objects)", "over-broad entity access rule", "entities")
             rows.append({"entity": e, "count": cnt, "access": access})
@@ -693,9 +793,23 @@ class MendixRecon:
             yield self.ev("warn", f"deeplink enum failed: {ex}", "deeplinks")
 
     # ------------------------- live session primitives ---------------------- #
+    async def _auth_session(self):
+        """Best authenticated session for the engine's configured auth, or None.
+
+        Credentials -> login; else a supplied cookie / auth header -> use as-is;
+        callers fall back to guest_session() when this returns None.
+        """
+        if self.user:
+            s = await self.establish_session(self.user, self.pw)
+            if s:
+                return s
+        if self.cookie or self.custom_headers:
+            return await self.header_session()
+        return None
+
     async def establish_session(self, user, pw):
         """Return (cookies_dict, csrf, bootstrap_json) for a logged-in session, or None."""
-        c = httpx.AsyncClient(verify=False, timeout=12, follow_redirects=False, headers={"User-Agent": UA})
+        c = self._client()
         try:
             lb = await self._xas(c, {"action": "login", "params": {"username": user, "password": pw}})
             if lb is None or '"csrftoken"' not in lb.text:
@@ -711,9 +825,26 @@ class MendixRecon:
         finally:
             await c.aclose()
 
+    async def header_session(self):
+        """Return (cookies, csrf, boot) for a session pre-authenticated via cookie /
+        auth header (no login). None if the supplied session isn't accepted."""
+        c = self._client()
+        try:
+            gb = await c.post(self.base + "/xas/",
+                              json={"action": "get_session_data", "params": {"preferredLanguages": ["en_US"]}},
+                              headers={"Content-Type": "application/json"})
+            if gb.status_code == 401:
+                return None
+            boot = gb.json()
+            return dict(c.cookies), boot.get("csrftoken", ""), boot
+        except Exception:
+            return None
+        finally:
+            await c.aclose()
+
     async def guest_session(self):
         """Return (cookies, csrf, boot) for a fresh anonymous session."""
-        c = httpx.AsyncClient(verify=False, timeout=12, follow_redirects=False, headers={"User-Agent": UA})
+        c = self._client()
         try:
             gb = await self._xas(c, {"action": "get_session_data", "params": {"preferredLanguages": ["en_US"]}})
             boot = gb.json() if gb else {}
@@ -725,53 +856,218 @@ class MendixRecon:
 # --------------------------------------------------------------------------- #
 #  Stateless live primitives used by the API (microflow exec + retrieve)
 # --------------------------------------------------------------------------- #
-async def live_session(base, user=None, pw=None):
-    eng = MendixRecon(base, user, pw)
-    if user:
-        s = await eng.establish_session(user, pw)
-        if s:
-            return s
-    return await eng.guest_session()
+def _live_engine(base, user, pw, proxy, cookie, headers, throttle: Throttle):
+    eng = MendixRecon(base, user, pw, {"proxy": proxy, "cookie": cookie, "headers": headers})
+    eng.throttle = throttle
+    return eng
 
 
-async def execute_microflow(base, action_hash, applyto="none", guids=None, user=None, pw=None):
-    cookies, csrf, _ = await live_session(base, user, pw)
+async def _live_session(eng):
+    """Best available session for a live action: auth (creds/cookie) else guest."""
+    return await eng._auth_session() or await eng.guest_session()
+
+
+async def execute_microflow(base, action_hash, applyto="none", guids=None, user=None, pw=None,
+                            proxy=None, cookie=None, headers=None, delay=0):
+    """Invoke a microflow, transparently re-logging-in once if the session lapsed."""
+    base = base.rstrip("/")
+    throttle = Throttle(delay)
+    eng = _live_engine(base, user, pw, proxy, cookie, headers, throttle)
     params = {"actionname": action_hash, "applyto": applyto}
     if guids:
         params["guids"] = guids
-    async with httpx.AsyncClient(verify=False, timeout=20, follow_redirects=False,
-                                 headers={"User-Agent": UA}) as c:
-        r = await c.post(base.rstrip("/") + "/xas/",
-                         json={"action": "executeaction", "params": params},
-                         headers={"Content-Type": "application/json", "X-Csrf-Token": csrf},
-                         cookies=cookies)
-        try:
-            body = r.json()
-        except Exception:
-            body = r.text
-        return {"status": r.status_code, "body": body}
+    for attempt in (0, 1):
+        cookies, csrf, _ = await _live_session(eng)
+        async with make_client(proxy, _auth_headers(cookie, headers), throttle, timeout=20) as c:
+            r = await c.post(base + "/xas/",
+                             json={"action": "executeaction", "params": params},
+                             headers={"Content-Type": "application/json", "X-Csrf-Token": csrf},
+                             cookies=cookies)
+            try:
+                body = r.json()
+            except Exception:
+                body = r.text
+            if attempt == 0 and _is_session_error(r.status_code, body):
+                continue  # session expired — re-establish and retry once
+            return {"status": r.status_code, "body": body, "retried": attempt == 1}
 
 
-async def retrieve_xpath(base, xpath, amount=20, attrs=None, user=None, pw=None):
-    cookies, csrf, _ = await live_session(base, user, pw)
+async def retrieve_xpath(base, xpath, amount=20, attrs=None, user=None, pw=None,
+                         proxy=None, cookie=None, headers=None, delay=0):
+    base = base.rstrip("/")
+    throttle = Throttle(delay)
+    eng = _live_engine(base, user, pw, proxy, cookie, headers, throttle)
     # NB: do NOT send schema "id": "" — modern Mendix (10.x) treats an empty schema-id
     # as a lookup for a registered retrieve schema, fails, and returns a masked
     # {"type":"exception","result":560}. Omitting id lets the runtime build an ad-hoc schema.
     schema = {"offset": 0, "amount": amount, "sort": [], "attributes": attrs or {}}
-    async with httpx.AsyncClient(verify=False, timeout=20, follow_redirects=False,
-                                 headers={"User-Agent": UA}) as c:
-        r = await c.post(base.rstrip("/") + "/xas/",
-                         json={"action": "retrieve_by_xpath", "params": {"xpath": xpath, "schema": schema}},
-                         headers={"Content-Type": "application/json", "X-Csrf-Token": csrf},
-                         cookies=cookies)
+    for attempt in (0, 1):
+        cookies, csrf, _ = await _live_session(eng)
+        async with make_client(proxy, _auth_headers(cookie, headers), throttle, timeout=20) as c:
+            r = await c.post(base + "/xas/",
+                             json={"action": "retrieve_by_xpath", "params": {"xpath": xpath, "schema": schema}},
+                             headers={"Content-Type": "application/json", "X-Csrf-Token": csrf},
+                             cookies=cookies)
+            try:
+                body = r.json()
+            except Exception:
+                body = r.text
+            if attempt == 0 and _is_session_error(r.status_code, body):
+                continue
+            return {"status": r.status_code, "body": body, "retried": attempt == 1}
+
+
+async def retrieve_candidates(base, entity, amount=25, user=None, pw=None,
+                              proxy=None, cookie=None, headers=None, delay=0):
+    """List objects of `entity` as {guid, label, attributes} to suggest microflow guids.
+
+    Requests the entity's readable attribute schema (from the session bootstrap) so
+    each guid carries a human label (Name/Title/…); falls back to bare guids when the
+    schema is unknown. Re-logs-in once on an expired session.
+    """
+    base = base.rstrip("/")
+    throttle = Throttle(delay)
+    eng = _live_engine(base, user, pw, proxy, cookie, headers, throttle)
+    amount = max(1, min(int(amount or 25), 200))
+    for attempt in (0, 1):
+        cookies, csrf, boot = await _live_session(eng)
+        schema_attrs = MendixRecon._attrs_schema(boot or {}, entity)
+        schema = {"offset": 0, "amount": amount, "sort": [], "attributes": schema_attrs}
+        async with make_client(proxy, _auth_headers(cookie, headers), throttle, timeout=20) as c:
+            r = await c.post(base + "/xas/",
+                             json={"action": "retrieve_by_xpath", "params": {"xpath": f"//{entity}", "schema": schema}},
+                             headers={"Content-Type": "application/json", "X-Csrf-Token": csrf},
+                             cookies=cookies)
+            try:
+                body = r.json()
+            except Exception:
+                body = None
+            if attempt == 0 and _is_session_error(r.status_code, body):
+                continue
+            objs = []
+            for o in (body.get("objects") if isinstance(body, dict) else None) or []:
+                a = {k: v.get("value") for k, v in (o.get("attributes") or {}).items()}
+                objs.append({"guid": o.get("guid"), "label": _pick_label(a), "attributes": a})
+            return {"status": r.status_code, "entity": entity, "count": len(objs),
+                    "labeled": bool(schema_attrs and objs and objs[0]["label"]),
+                    "objects": objs, "body": None if objs else body}
+
+
+async def _matrix_read(client, base, entity, cookies, csrf, req_headers, boot, deep, probe_create):
+    """One entity's access for one identity: read count, optional attr set + create probe."""
+    hdrs = {"Content-Type": "application/json", "X-Csrf-Token": csrf, **req_headers}
+    out = {}
+    try:
+        r = await client.post(base + "/xas/",
+                              json={"action": "retrieve_by_xpath",
+                                    "params": {"xpath": f"//{entity}", "schema": {}, "count": True}},
+                              headers=hdrs, cookies=cookies)
+        j = r.json()
+        cnt = j.get("count", "ERR") if isinstance(j, dict) else "ERR"
+    except Exception:
+        cnt = "ERR"
+    if cnt == "ERR":
+        out.update(access="denied", count=None)
+    elif cnt == 0:
+        out.update(access="empty", count=0)
+    else:
+        out.update(access="read", count=cnt)
+    # deep: which attributes are readable (per-attribute access audit)
+    if deep and out["access"] in ("read", "empty"):
+        schema_attrs = MendixRecon._attrs_schema(boot or {}, entity)
+        if schema_attrs:
+            try:
+                r = await client.post(base + "/xas/",
+                                      json={"action": "retrieve_by_xpath",
+                                            "params": {"xpath": f"//{entity}",
+                                                       "schema": {"offset": 0, "amount": 1, "sort": [], "attributes": schema_attrs}}},
+                                      headers=hdrs, cookies=cookies)
+                j = r.json()
+                objs = j.get("objects") if isinstance(j, dict) else None
+                if objs:
+                    out["attrs"] = sorted((objs[0].get("attributes") or {}).keys())
+                else:
+                    out["attrs"] = sorted(schema_attrs.keys())
+            except Exception:
+                pass
+    # create probe: non-committing instantiate — does this role have create access?
+    if probe_create:
         try:
-            body = r.json()
+            r = await client.post(base + "/xas/",
+                                  json={"action": "create", "params": {"objecttype": entity}},
+                                  headers=hdrs, cookies=cookies)
+            try:
+                b = r.json()
+            except Exception:
+                b = r.text
+            denied = r.status_code in (401, 403) or (isinstance(b, dict) and b.get("type") == "exception")
+            out["create"] = "denied" if denied else ("allowed" if r.status_code < 400 else "denied")
         except Exception:
-            body = r.text
-        return {"status": r.status_code, "body": body}
+            out["create"] = "err"
+    return out
 
 
-async def bruteforce_debugger_stream(base, words, concurrency=8):
+async def access_matrix_stream(base, entities, identities, proxy=None, delay=0,
+                               deep=False, probe_create=False):
+    """Compare entity access across multiple identities (users, cookie/header, and/or guest).
+
+    identities: list of {"label","username","password","cookie","headers"};
+      no username/cookie/headers => guest/anonymous.
+    deep=True also records the readable attribute set per identity (per-attribute audit).
+    probe_create=True adds a NON-COMMITTING create-access probe per identity.
+    Yields: start -> log*(session setup) -> row*(one per entity) -> done{rows}
+    """
+    base = base.rstrip("/")
+    throttle = Throttle(delay)
+    labels = [i["label"] for i in identities]
+    yield {"type": "start", "entities": entities, "identities": labels,
+           "deep": deep, "probe_create": probe_create}
+    async with make_client(proxy, {"User-Agent": UA}, throttle, timeout=15) as client:
+        sessions: dict[str, dict | None] = {}
+        for ident in identities:
+            label = ident["label"]
+            user, pw = ident.get("username"), ident.get("password") or ""
+            cookie, ihdrs = ident.get("cookie"), ident.get("headers")
+            eng = _live_engine(base, user, pw, proxy, cookie, ihdrs, throttle)
+            req_headers = {k: v for k, v in _auth_headers(cookie, ihdrs).items() if k != "User-Agent"}
+            if user:
+                sess = await eng.establish_session(user, pw)
+                if not sess:
+                    yield {"type": "log", "level": "warn", "msg": f"{label}: login failed for '{user}'"}
+                    sessions[label] = None
+                    continue
+                cookies, csrf, boot = sess
+                yield {"type": "log", "level": "ok", "msg": f"{label}: authenticated as '{user}' (roles={boot.get('roles')})"}
+            elif cookie or ihdrs:
+                sess = await eng.header_session()
+                if not sess:
+                    yield {"type": "log", "level": "warn", "msg": f"{label}: supplied cookie/header not accepted (401)"}
+                    sessions[label] = None
+                    continue
+                cookies, csrf, boot = sess
+                yield {"type": "log", "level": "ok", "msg": f"{label}: cookie/header session (roles={boot.get('roles')})"}
+            else:
+                cookies, csrf, boot = await eng.guest_session()
+                yield {"type": "log", "level": "ok", "msg": f"{label}: anonymous/guest session established"}
+            sessions[label] = {"cookies": cookies, "csrf": csrf, "headers": req_headers, "boot": boot}
+
+        rows = []
+        for entity in entities:
+            row = {"entity": entity, "results": {}}
+            for label in labels:
+                sess = sessions.get(label)
+                if not sess:
+                    row["results"][label] = {"access": "no-session", "count": None}
+                    continue
+                row["results"][label] = await _matrix_read(
+                    client, base, entity, sess["cookies"], sess["csrf"], sess["headers"],
+                    sess["boot"], deep, probe_create)
+            rows.append(row)
+            yield {"type": "row", "row": row}
+        yield {"type": "done", "rows": rows}
+
+
+async def bruteforce_debugger_stream(base, words, concurrency=8, proxy=None):
     """Async-generator brute force of the /debugger/ password. Yields event dicts.
 
     Wire format: POST /debugger/ with header  X-Debugger-Authentication: base64(password).
@@ -792,7 +1088,7 @@ async def bruteforce_debugger_stream(base, words, concurrency=8):
     yield {"type": "start", "total": total, "concurrency": conc}
 
     async with httpx.AsyncClient(verify=False, timeout=12, follow_redirects=False,
-                                 headers={"User-Agent": UA}) as c:
+                                 headers={"User-Agent": UA}, proxy=proxy) as c:
         async def hit_code(pw=None):
             headers = {"Content-Type": "application/json"}
             if pw is not None:

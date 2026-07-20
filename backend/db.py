@@ -30,6 +30,18 @@ CREATE TABLE IF NOT EXISTS scans (
     log_json    TEXT,
     FOREIGN KEY(target_id) REFERENCES targets(id)
 );
+CREATE TABLE IF NOT EXISTS compares (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    base_url        TEXT NOT NULL,
+    entities_json   TEXT,
+    identities_json TEXT,             -- labels + usernames only, never passwords
+    identities_n    INTEGER DEFAULT 0,
+    status          TEXT NOT NULL,    -- running | done | error
+    started         REAL NOT NULL,
+    finished        REAL,
+    result_json     TEXT,
+    log_json        TEXT
+);
 """
 
 
@@ -116,3 +128,49 @@ def list_targets() -> list[dict]:
 def delete_scan(scan_id: int):
     with _conn() as c:
         c.execute("DELETE FROM scans WHERE id=?", (scan_id,))
+
+
+# ------------------------------- access compares ----------------------------- #
+def create_compare(base_url: str, entities: list[str], identities: list[dict]) -> int:
+    """identities: [{"label","username"}] — passwords are never persisted."""
+    with _conn() as c:
+        cur = c.execute(
+            "INSERT INTO compares(base_url,entities_json,identities_json,identities_n,status,started) "
+            "VALUES(?,?,?,?,?,?)",
+            (base_url, json.dumps(entities), json.dumps(identities), len(identities),
+             "running", time.time()))
+        return cur.lastrowid
+
+
+def finish_compare(compare_id: int, status: str, result: dict | None, log: list | None):
+    with _conn() as c:
+        c.execute(
+            "UPDATE compares SET status=?,finished=?,result_json=?,log_json=? WHERE id=?",
+            (status, time.time(), json.dumps(result) if result else None,
+             json.dumps(log) if log else None, compare_id))
+
+
+def get_compare(compare_id: int) -> dict | None:
+    with _conn() as c:
+        row = c.execute("SELECT * FROM compares WHERE id=?", (compare_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["entities"] = json.loads(d.pop("entities_json")) if d.get("entities_json") else []
+        d["identities"] = json.loads(d.pop("identities_json")) if d.get("identities_json") else []
+        d["result"] = json.loads(d.pop("result_json")) if d.get("result_json") else None
+        d["log"] = json.loads(d.pop("log_json")) if d.get("log_json") else None
+        return d
+
+
+def list_compares(limit: int = 200) -> list[dict]:
+    with _conn() as c:
+        rows = c.execute(
+            "SELECT id,base_url,identities_n,status,started,finished FROM compares "
+            "ORDER BY started DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_compare(compare_id: int):
+    with _conn() as c:
+        c.execute("DELETE FROM compares WHERE id=?", (compare_id,))

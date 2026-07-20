@@ -28,6 +28,10 @@ body{background:radial-gradient(1200px 600px at 80% -10%,#c1000726,transparent),
 .side-section.grow{flex:1}
 .side-head{font-size:11px;text-transform:uppercase;letter-spacing:1.2px;color:var(--muted);margin:4px 2px 8px}
 .list{overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding-right:2px}
+.list.compact{max-height:150px}
+.proxy-input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;color:var(--txt);
+  padding:8px 10px;font-size:12.5px;font-family:var(--mono);outline:none;transition:.15s}
+.proxy-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-d)}
 .list-item{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:9px 11px;
   cursor:pointer;transition:.15s;display:flex;flex-direction:column;gap:3px}
 .list-item:hover{border-color:var(--accent-d);background:var(--panel2)}
@@ -58,6 +62,7 @@ body{background:radial-gradient(1200px 600px at 80% -10%,#c1000726,transparent),
 .panel-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px}
 .panel-head h2{margin:0;font-size:16px;font-weight:650;font-family:var(--head)}
 .result-head .sub{font-size:12px;color:var(--muted);margin-top:3px;font-family:var(--mono)}
+.result-head-right{display:flex;flex-direction:column;align-items:flex-end;gap:8px}
 
 /* ── form ── */
 .form-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:11px}
@@ -141,9 +146,38 @@ table.tbl tr:hover td{background:#0f1620}
 .finding .fd{font-size:12px;color:var(--muted);font-family:var(--mono)}
 
 .card{border:1px solid var(--line);border-radius:11px;padding:14px;margin-bottom:12px;background:var(--panel2)}
-.card h3{margin:0 0 10px;font-size:13px;font-weight:650;color:var(--accent);font-family:var(--mono)}
+.card h3{margin:0;font-size:13px;font-weight:650;color:var(--accent);font-family:var(--mono)}
 .card h3 .sub{color:var(--muted);font-weight:400;margin-left:8px}
+.card-h{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
+.card-actions{display:flex;gap:8px;flex:none}
 .empty-state{color:var(--muted);text-align:center;padding:40px;font-size:13px}
+
+/* ── identity rows (access compare) ── */
+.identity-row{display:flex;gap:8px;margin-bottom:8px;align-items:center}
+.identity-row input{flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:8px;
+  color:var(--txt);padding:8px 10px;font-size:12.5px;font-family:var(--mono);outline:none;transition:.15s}
+.identity-row input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-d)}
+.identity-row .ir-remove{flex:none}
+.identity-row .ir-remove:disabled{opacity:.35;cursor:not-allowed}
+
+/* ── microflow guid candidate picker ── */
+.cand-list{max-height:220px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;
+  margin-top:8px;background:var(--bg)}
+.cand{display:flex;gap:10px;align-items:center;padding:6px 10px;cursor:pointer;border-bottom:1px solid var(--line);font-size:12.5px}
+.cand:last-child{border-bottom:none}
+.cand:hover{background:var(--panel2)}
+.cand.picked{background:#04261c}
+.cand-guid{font-family:var(--mono);color:var(--info);flex:none;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cand-label{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ── access-matrix create/attr tags ── */
+.wtag,.atag{font-family:var(--mono);font-size:10px;font-weight:700;padding:0 4px;border-radius:4px;margin-left:4px;cursor:help}
+.wtag.yes{background:#43000f;color:var(--crit)}
+.wtag.no{background:#04261c;color:var(--ok)}
+.wtag.err{background:#1a212c;color:var(--warn)}
+.atag{background:#161b22;color:var(--info)}
+table.tbl tr.flagged td{background:#2a1605}
+table.tbl tr.flagged:hover td{background:#331a06}
 
 /* microflow hashes */
 .hash{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:12px;

@@ -17,17 +17,67 @@ function xasHint(body) {
   return `Mendix exception (result ${body.result}).`;
 }
 
-const state = { base: "", user: "", pass: "", result: {}, es: null, activeScan: null };
+const state = { base: "", user: "", pass: "", cookie: "", headers: null, proxy: "", delayMs: 0,
+                result: {}, es: null, activeScan: null,
+                cmpEs: null, activeCompare: null, cmpRows: [], cmpIdentities: [], cmpDeep: false, cmpProbe: false };
+
+// seconds of per-request delay for the API (UI is in ms); null when 0
+const delaySec = () => state.delayMs > 0 ? state.delayMs / 1000 : null;
+// parse a "Name: value" per-line textarea into a headers object, or null
+function parseHeaders(text) {
+  const h = {};
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const i = line.indexOf(":");
+    if (i < 1) continue;
+    const k = line.slice(0, i).trim(), v = line.slice(i + 1).trim();
+    if (k && v) h[k] = v;
+  }
+  return Object.keys(h).length ? h : null;
+}
+// auth/transport fields shared by every live call, from the current scan context
+const liveCtx = () => ({ username: state.user || null, password: state.pass || null,
+                         cookie: state.cookie || null, headers: state.headers || null,
+                         proxy: state.proxy || null, delay: delaySec() });
+
+/* ───────────────────────── views ───────────────────────── */
+// Exactly one of these four top-level panels is visible at a time.
+function showView(view) {
+  $("#formPanel").hidden = view !== "scanForm";
+  $("#resultPanel").hidden = view !== "scanResult";
+  $("#cmpFormPanel").hidden = view !== "cmpForm";
+  $("#cmpResultPanel").hidden = view !== "cmpResult";
+}
 
 /* ───────────────────────── boot ───────────────────────── */
 window.addEventListener("DOMContentLoaded", () => {
   $("#scanBtn").onclick = startScan;
-  $("#newScanBtn").onclick = () => { $("#formPanel").hidden = false; $("#resultPanel").hidden = true; };
+  $("#newScanBtn").onclick = () => showView("scanForm");
+  $("#newCompareBtn").onclick = () => { showView("cmpForm"); ensureIdentityRows(); };
+  $("#addIdentityBtn").onclick = () => addIdentityRow();
+  $("#cmpRunBtn").onclick = runCompare;
   $$(".tab").forEach(t => t.onclick = () => switchTab(t.dataset.tab));
   $("#execClose").onclick = () => $("#execModal").hidden = true;
   $("#ex_armed").onchange = (e) => $("#ex_run").disabled = !e.target.checked;
   $("#ex_run").onclick = runExec;
-  health(); loadTargets(); loadScans();
+
+  state.proxy = localStorage.getItem("mx_proxy") || "";
+  $("#g_proxy").value = state.proxy;
+  $("#g_proxy").addEventListener("change", () => {
+    state.proxy = $("#g_proxy").value.trim();
+    localStorage.setItem("mx_proxy", state.proxy);
+  });
+
+  state.delayMs = Math.max(0, +(localStorage.getItem("mx_delay") || 0) || 0);
+  $("#g_delay").value = state.delayMs || "";
+  $("#g_delay").addEventListener("change", () => {
+    state.delayMs = Math.max(0, +$("#g_delay").value || 0);
+    localStorage.setItem("mx_delay", state.delayMs);
+  });
+
+  $("#ex_loadcands").onclick = loadExecCandidates;
+  $("#ex_applyto").onchange = () => { $("#ex_candbox").hidden = $("#ex_applyto").value !== "selection"; };
+
+  health(); loadTargets(); loadScans(); loadCompares();
   setInterval(health, 8000);
 });
 
@@ -45,7 +95,7 @@ async function loadTargets() {
         ${t.total_crit ? `<span class="badge crit">${t.total_crit}</span>` : ""}</div>
       <div class="li-meta"><span>${t.scan_count} scan(s)</span><span>${t.last_scan ? fmtTime(t.last_scan).split(",")[0] : ""}</span></div>
     </div>`).join("") : `<div class="muted" style="padding:4px">No targets yet.</div>`;
-  $$("#targetList .list-item").forEach(el => el.onclick = () => { $("#f_base").value = el.dataset.base; $("#formPanel").hidden = false; $("#resultPanel").hidden = true; });
+  $$("#targetList .list-item").forEach(el => el.onclick = () => { $("#f_base").value = el.dataset.base; showView("scanForm"); });
 }
 
 async function loadScans() {
@@ -67,12 +117,15 @@ async function startScan() {
   const base = $("#f_base").value.trim();
   if (!/^https?:\/\//.test(base)) { alert("Target must start with http:// or https://"); return; }
   state.base = base; state.user = $("#f_user").value.trim(); state.pass = $("#f_pass").value;
+  state.cookie = $("#f_cookie").value.trim(); state.headers = parseHeaders($("#f_headers").value);
   state.result = {};
   const body = {
     base_url: base, username: state.user || null, password: state.pass || null,
+    cookie: state.cookie || null, headers: state.headers || null,
     rows: +$("#f_rows").value || 5,
     extract: $("#f_extract").checked, services: $("#f_services").checked, debugger: $("#f_debugger").checked,
     extra_services: $("#f_xsvc").value.trim() || null, extra_entities: $("#f_xent").value.trim() || null,
+    proxy: state.proxy || null, delay: delaySec(),
   };
   $("#scanBtn").disabled = true; $("#scanState").innerHTML = `<span class="spin"></span> starting…`;
   let res;
@@ -121,7 +174,7 @@ function appendLog(ev) {
 
 /* ───────────────────────── open / render ───────────────────────── */
 function openResult(base, auth) {
-  $("#formPanel").hidden = true; $("#resultPanel").hidden = false;
+  showView("scanResult");
   $("#r_title").textContent = host(base);
   $("#r_sub").textContent = base + "  ·  auth=" + auth;
   switchTab("console");
@@ -132,8 +185,10 @@ function openResult(base, auth) {
 async function openScan(id, el) {
   $$("#scanList .list-item").forEach(e => e.classList.remove("active")); el?.classList.add("active");
   const scan = await api(`/api/scans/${id}`);
-  state.base = scan.base_url; state.user = scan.auth === "none" ? "" : scan.auth; state.pass = "";
-  state.result = scan.result || {};
+  state.base = scan.base_url;
+  state.user = (scan.auth === "none" || scan.auth === "cookie/header") ? "" : scan.auth;
+  state.pass = ""; state.cookie = ""; state.headers = null;
+  state.result = scan.result || {}; state.activeScan = id;
   openResult(scan.base_url, scan.auth);
   $("#console").innerHTML = "";
   (scan.log || []).forEach(appendLog);
@@ -144,13 +199,21 @@ async function openScan(id, el) {
 function switchTab(name) {
   $$(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
   $$(".tabpane").forEach(p => p.classList.toggle("active", p.dataset.pane === name));
+  if (name === "diff") renderDiffPane();
 }
 
 function renderAll() {
   renderChips(); renderFindings(); renderServices(); renderEntities();
   renderMicroflows(); renderDeeplinks(); renderDebugger(); renderHandlers();
   $("#raw").textContent = JSON.stringify(state.result, null, 2);
-  setCnt();
+  setCnt(); updateScanActions();
+}
+
+function updateScanActions() {
+  const el = $("#r_actions"); if (!el) return;
+  el.innerHTML = state.activeScan
+    ? `<a class="btn tiny" href="/api/scans/${state.activeScan}/export/report.xlsx" title="full assessment as Excel">⬇ Full report .xlsx</a>`
+    : "";
 }
 function renderTab(key) {
   if (["services","odata_meta"].includes(key)) renderServices();
@@ -207,7 +270,7 @@ function renderEntities() {
     const a = String(e.access); const cls = a.startsWith("OVER") ? "over" : a.startsWith("READ") ? "read" : a === "empty" ? "empty" : "deny";
     return [`<span class="ent-link" data-ent="${esc(e.entity)}" title="retrieve //${esc(e.entity)}">${esc(e.entity)}</span>`,
             e.count, `<span class="pill ${cls}">${esc(a)}</span>`];
-  })));
+  })), state.activeScan ? `<a class="btn tiny" href="/api/scans/${state.activeScan}/export/entities.xlsx">⬇ Export .xlsx</a>` : "");
   ext.forEach(x => {
     if (!x.rows?.length) return;
     const cols = [...new Set(x.rows.flatMap(r => Object.keys(r)))].slice(0, 9);
@@ -235,12 +298,12 @@ function renderMicroflows() {
     inner += `<div class="param-row" style="font-weight:700;color:var(--muted)"><span class="pe">PARAM ENTITIES</span><span># hashes</span></div>`;
     inner += (d.groups || []).slice().sort((a, b) => a.params.length - b.params.length).map(g => `
       <div class="param-row"><span class="pe ${g.params.length ? "" : "none"}">${g.params.length ? esc(g.params.join(", ")) : "(parameterless)"}</span>
-        <span>${g.hashes.map(hsh => hashChip(hsh, g.params.length ? "selection" : "none")).join("")}</span></div>`).join("");
+        <span>${g.hashes.map(hsh => hashChip(hsh, g.params.length ? "selection" : "none", paramEntity(g.params))).join("")}</span></div>`).join("");
     if (d.associations?.length) inner += `<div style="margin-top:12px"><b class="muted">Associations:</b><br>${d.associations.map(a => `<span class="hash">${esc(a)}</span>`).join("")}</div>`;
     h += card(`${label} perspective <span class="sub">${d.total} group(s) · ${d.parameterless?.length || 0} parameterless</span>`, inner);
   }
   el.innerHTML = h || `<div class="empty-state">No client-invocable microflows captured.</div>`;
-  $$("#microflows .hash[data-hash]").forEach(c => c.onclick = () => openExec(c.dataset.hash, c.dataset.applyto));
+  $$("#microflows .hash[data-hash]").forEach(c => c.onclick = () => openExec(c.dataset.hash, c.dataset.applyto, c.dataset.entity));
 }
 
 function renderDeeplinks() {
@@ -314,7 +377,7 @@ async function runDebuggerBrute() {
   try {
     const resp = await fetch("/api/live/debugger-brute", {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: ctrl.signal,
-      body: JSON.stringify({ base_url: state.base, words, include_builtin, concurrency }),
+      body: JSON.stringify({ base_url: state.base, words, include_builtin, concurrency, proxy: state.proxy || null }),
     });
     if (!resp.ok) throw new Error(await resp.text() || resp.status);
     const reader = resp.body.getReader(); const dec = new TextDecoder(); let buf = "";
@@ -374,14 +437,64 @@ function renderHandlers() {
   $("#handlers").innerHTML = h || `<div class="empty-state">No surface data.</div>`;
 }
 
+/* ───────────────────────── retest / scan diff ───────────────────────── */
+async function renderDiffPane() {
+  const el = $("#diffPane"); if (!el) return;
+  if (!state.activeScan) { el.innerHTML = `<div class="empty-state">Open a finished scan to diff it against a baseline.</div>`; return; }
+  const all = await api("/api/scans").catch(() => []);
+  const others = all.filter(s => s.base_url === state.base && s.id !== state.activeScan && s.status === "done");
+  if (!others.length) {
+    el.innerHTML = `<div class="card"><h3>Retest diff</h3>
+      <div class="empty-state">No other finished scans of ${esc(host(state.base))} yet. Re-scan this target (e.g. after a fix) and come back to see what changed.</div></div>`;
+    return;
+  }
+  el.innerHTML = `<div class="card"><div class="card-h"><h3>Retest diff <span class="sub">what changed vs a baseline scan</span></h3></div>
+    <div style="display:flex;gap:9px;align-items:flex-end;flex-wrap:wrap">
+      <label class="fld" style="min-width:300px"><span>Baseline scan</span>
+        <select id="diff_base">${others.map(s => `<option value="${s.id}">#${s.id} · ${esc(s.auth)} · ${fmtTime(s.started)}</option>`).join("")}</select></label>
+      <button class="btn btn-primary" id="diff_run">⇄ Diff</button>
+    </div><div id="diffOut" style="margin-top:12px"></div></div>`;
+  $("#diff_run").onclick = runDiff;
+}
+
+async function runDiff() {
+  const baseId = +$("#diff_base").value;
+  $("#diffOut").innerHTML = `<span class="spin"></span> diffing…`;
+  try { renderDiff(await api(`/api/scans/${state.activeScan}/diff/${baseId}`)); }
+  catch (e) { $("#diffOut").innerHTML = `<div class="muted">error: ${esc(e.message)}</div>`; }
+}
+
+function renderDiff(d) {
+  const fRow = (f) => `<div class="finding ${f.severity}"><div class="sv">${f.severity}</div>
+    <div><div class="ft">${esc(f.title)}</div>${f.detail ? `<div class="fd">${esc(f.detail)}</div>` : ""}</div></div>`;
+  const op = d.findings.opened, rs = d.findings.resolved;
+  let h = `<div class="muted" style="margin-bottom:10px">baseline #${d.old.id} (${fmtTime(d.old.started)}) → current #${d.new.id} (${fmtTime(d.new.started)})</div>`;
+  h += card(`✓ Resolved findings <span class="sub">${rs.length}</span>`, rs.length ? rs.map(fRow).join("") : `<div class="muted">none</div>`);
+  h += card(`⚠ Newly opened findings <span class="sub">${op.length}</span>`, op.length ? op.map(fRow).join("") : `<div class="muted">none</div>`);
+  if (d.entities.length) h += card(`Entity access changes <span class="sub">${d.entities.length}</span>`,
+    tbl(["entity", "before", "after"], d.entities.map(e => [esc(e.entity), esc(e.old ?? "—"), esc(e.new ?? "—")])));
+  const so = d.services.opened, sc = d.services.closed;
+  if (so.length || sc.length) h += card("Service exposure changes",
+    tbl(["change", "url", "code"], [...sc.map(s => ["closed", s.url, s.code]), ...so.map(s => ["opened", s.url, s.code])]
+      .map(([c, u, code]) => [c, esc(u), codeCell(code)])));
+  if (d.debugger) h += card("Debugger status change",
+    `<div class="muted">enabled: ${d.debugger.old.enabled} → ${d.debugger.new.enabled}${d.debugger.new.password ? ` · password recovered: ${esc(d.debugger.new.password)}` : ""}</div>`);
+  if (!rs.length && !op.length && !d.entities.length && !so.length && !sc.length && !d.debugger)
+    h += `<div class="empty-state">No differences detected between these two scans.</div>`;
+  $("#diffOut").innerHTML = h;
+}
+
 /* ───────────────────────── widgets ───────────────────────── */
-function card(title, inner) { return `<div class="card"><h3>${title}</h3>${inner}</div>`; }
+function card(title, inner, actions) {
+  return `<div class="card"><div class="card-h"><h3>${title}</h3>${actions ? `<div class="card-actions">${actions}</div>` : ""}</div>${inner}</div>`;
+}
 function tbl(cols, rows) {
   return `<table class="tbl"><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead>
     <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
 }
 function codeCell(c) { const cl = c === 404 || c === 0 ? "dim" : c >= 500 ? "warn" : c === 200 ? "ok" : "info"; return `<span class="tag-${cl}">${c}</span>`; }
-function hashChip(h, applyto) { return `<span class="hash" data-hash="${esc(h)}" data-applyto="${applyto}"><span class="ic">⚡</span>${esc(h)}</span>`; }
+function hashChip(h, applyto, entity) { return `<span class="hash" data-hash="${esc(h)}" data-applyto="${applyto}" data-entity="${esc(entity || "")}"><span class="ic">⚡</span>${esc(h)}</span>`; }
+const paramEntity = (params) => (params || []).find(p => /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+$/.test(p)) || "";
 
 function liveRetrieveBox() {
   return `<div class="card"><h3>Live retrieve <span class="sub">retrieve_by_xpath in a ${state.user ? "user" : "guest"} session</span></h3>
@@ -396,7 +509,7 @@ async function liveRetrieve() {
   $("#lr_out").innerHTML = `<span class="spin"></span> retrieving…`;
   try {
     const r = await api("/api/live/retrieve", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ base_url: state.base, xpath, amount, username: state.user || null, password: state.pass || null }) });
+      body: JSON.stringify({ base_url: state.base, xpath, amount, ...liveCtx() }) });
     const objs = (r.body && r.body.objects) || [];
     if (!objs.length) {
       const hint = xasHint(r.body);
@@ -413,10 +526,41 @@ async function liveRetrieve() {
 }
 
 /* ───────────────────────── microflow execute ───────────────────────── */
-function openExec(hash, applyto) {
+function openExec(hash, applyto, entity) {
   $("#ex_hash").value = hash; $("#ex_applyto").value = applyto || "none"; $("#ex_guids").value = "";
   $("#ex_armed").checked = false; $("#ex_run").disabled = true; $("#ex_out").hidden = true; $("#ex_out").textContent = "";
-  $("#ex_state").textContent = ""; $("#execModal").hidden = false;
+  $("#ex_state").textContent = "";
+  $("#ex_entity").value = entity || "";
+  $("#ex_candbox").hidden = (applyto || "none") !== "selection";
+  $("#ex_cands").hidden = true; $("#ex_cands").innerHTML = ""; $("#ex_candstate").textContent = "";
+  $("#execModal").hidden = false;
+}
+function addExecGuid(guid) {
+  const box = $("#ex_guids");
+  const cur = box.value.split(",").map(s => s.trim()).filter(Boolean);
+  if (!cur.includes(guid)) cur.push(guid);
+  box.value = cur.join(", ");
+}
+async function loadExecCandidates() {
+  const entity = $("#ex_entity").value.trim();
+  if (!/^[A-Za-z0-9_]+\.[A-Za-z0-9_]+$/.test(entity)) { $("#ex_candstate").textContent = "enter a Module.Entity to list guids"; return; }
+  $("#ex_candstate").innerHTML = `<span class="spin"></span> loading candidates…`;
+  $("#ex_cands").hidden = true;
+  try {
+    const r = await api("/api/live/candidates", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base_url: state.base, entity, amount: 50, ...liveCtx() }) });
+    const objs = r.objects || [];
+    if (!objs.length) {
+      const hint = xasHint(r.body);
+      $("#ex_candstate").innerHTML = `no objects readable (status ${r.status})` + (hint ? ` — <span class="warn-text">${esc(hint)}</span>` : "");
+      return;
+    }
+    $("#ex_candstate").textContent = `${objs.length} object(s)` + (r.labeled ? "" : " · no readable label attributes — showing guids only") + " · click to add";
+    $("#ex_cands").hidden = false;
+    $("#ex_cands").innerHTML = objs.map(o =>
+      `<div class="cand" data-guid="${esc(o.guid)}"><span class="cand-guid">${esc(o.guid)}</span><span class="cand-label">${esc(o.label || "—")}</span></div>`).join("");
+    $$("#ex_cands .cand").forEach(el => el.onclick = () => { addExecGuid(el.dataset.guid); el.classList.add("picked"); });
+  } catch (e) { $("#ex_candstate").textContent = "error: " + e.message; }
 }
 async function runExec() {
   const hash = $("#ex_hash").value.trim(); const applyto = $("#ex_applyto").value;
@@ -424,12 +568,180 @@ async function runExec() {
   $("#ex_run").disabled = true; $("#ex_state").innerHTML = `<span class="spin"></span> executing…`;
   try {
     const r = await api("/api/live/execute", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ base_url: state.base, action_hash: hash, applyto, guids: guids.length ? guids : null,
-        username: state.user || null, password: state.pass || null }) });
+      body: JSON.stringify({ base_url: state.base, action_hash: hash, applyto, guids: guids.length ? guids : null, ...liveCtx() }) });
     const hint = xasHint(r.body);
     $("#ex_out").hidden = false;
-    $("#ex_out").textContent = `HTTP ${r.status}\n` + (hint ? `\n⚠ ${hint}\n` : "") + `\n` + JSON.stringify(r.body, null, 2);
-    $("#ex_state").textContent = "done";
+    $("#ex_out").textContent = `HTTP ${r.status}` + (r.retried ? "  (session was refreshed and the call retried)" : "") + `\n`
+      + (hint ? `\n⚠ ${hint}\n` : "") + `\n` + JSON.stringify(r.body, null, 2);
+    $("#ex_state").textContent = r.retried ? "done · re-authenticated" : "done";
   } catch (e) { $("#ex_out").hidden = false; $("#ex_out").textContent = "error: " + e.message; $("#ex_state").textContent = ""; }
   $("#ex_run").disabled = false;
+}
+
+/* ───────────────────────── access compare ───────────────────────── */
+function addIdentityRow(label = "", user = "", pass = "") {
+  const div = document.createElement("div");
+  div.className = "identity-row";
+  div.innerHTML = `
+    <input class="ir-label" placeholder="Label (e.g. Standard user)" autocomplete="off">
+    <input class="ir-user" placeholder="username (blank = guest)" autocomplete="off">
+    <input class="ir-pass" type="password" placeholder="password" autocomplete="off">
+    <input class="ir-cookie" placeholder="or session cookie (SSO)" autocomplete="off">
+    <button class="btn tiny ir-remove" type="button" title="remove identity">✕</button>`;
+  $("#identityRows").appendChild(div);
+  div.querySelector(".ir-label").value = label;
+  div.querySelector(".ir-user").value = user;
+  div.querySelector(".ir-pass").value = pass;
+  div.querySelector(".ir-remove").onclick = () => { div.remove(); syncRemoveButtons(); };
+  syncRemoveButtons();
+}
+function syncRemoveButtons() {
+  const rows = $$("#identityRows .identity-row");
+  rows.forEach(r => r.querySelector(".ir-remove").disabled = rows.length <= 1);
+}
+function ensureIdentityRows() {
+  if (!$("#identityRows").children.length) {
+    addIdentityRow("Guest / anonymous", "", "");
+    addIdentityRow("", "", "");
+  }
+}
+function collectIdentities() {
+  const raw = $$("#identityRows .identity-row").map((r, i) => {
+    const username = r.querySelector(".ir-user").value.trim();
+    const cookie = r.querySelector(".ir-cookie").value.trim();
+    const label = r.querySelector(".ir-label").value.trim() || username || (cookie ? "cookie/header" : `Identity ${i + 1}`);
+    return { label, username: username || null, password: r.querySelector(".ir-pass").value || null, cookie: cookie || null };
+  });
+  const seen = {};
+  return raw.map(it => {
+    seen[it.label] = (seen[it.label] || 0) + 1;
+    return { ...it, label: seen[it.label] > 1 ? `${it.label} (${seen[it.label]})` : it.label };
+  });
+}
+
+async function runCompare() {
+  const base = $("#c_base").value.trim();
+  if (!/^https?:\/\//.test(base)) { alert("Target must start with http:// or https://"); return; }
+  const entitiesRaw = $("#c_entities").value.trim();
+  const entities = entitiesRaw ? entitiesRaw.split(/[\s,]+/).filter(Boolean) : null;
+  const identities = collectIdentities();
+  if (!identities.length) { alert("Add at least one identity to compare"); return; }
+  state.cmpDeep = $("#c_deep").checked; state.cmpProbe = $("#c_probe").checked;
+  const body = { base_url: base, proxy: state.proxy || null, delay: delaySec(),
+                 deep: state.cmpDeep, probe_create: state.cmpProbe, entities, identities };
+  $("#cmpRunBtn").disabled = true; $("#cmpState").innerHTML = `<span class="spin"></span> starting…`;
+  let res;
+  try { res = await api("/api/compares", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); }
+  catch (e) { $("#cmpState").textContent = "error: " + e.message; $("#cmpRunBtn").disabled = false; return; }
+  openCompareResult(base, identities.map(i => i.label));
+  streamCompare(res.compare_id, true);
+}
+
+function streamCompare(id, live) {
+  if (state.cmpEs) state.cmpEs.close();
+  state.activeCompare = id;
+  const es = new EventSource(`/api/compares/${id}/stream`); state.cmpEs = es;
+  es.onmessage = (m) => {
+    let ev; try { ev = JSON.parse(m.data); } catch { return; }
+    if (ev.type === "start") {
+      state.cmpIdentities = ev.identities || state.cmpIdentities;
+      $("#cmp_sub").textContent = `${state.cmpBase}  ·  ${(ev.entities || []).length} entities × ${state.cmpIdentities.length} identities`;
+      renderCompareTable();
+    } else if (ev.type === "log") {
+      appendCompareLog(ev);
+    } else if (ev.type === "row") {
+      state.cmpRows.push(ev.row); renderCompareTable();
+    } else if (ev.type === "done") {
+      es.close(); state.cmpEs = null;
+      $("#cmpRunBtn").disabled = false; $("#cmpState").textContent = "";
+      if (ev.rows) state.cmpRows = ev.rows;
+      renderCompareTable();
+      if (live) loadCompares();
+    }
+  };
+  es.onerror = () => { es.close(); state.cmpEs = null; $("#cmpRunBtn").disabled = false; $("#cmpState").textContent = ""; };
+}
+
+function appendCompareLog(ev) {
+  const c = $("#cmpConsole"); if (!c || ev.type !== "log") return;
+  const div = document.createElement("div");
+  const tag = ev.level || "info";
+  div.className = "cl" + (tag === "dim" ? " dim" : "");
+  div.innerHTML = `<span class="tag tag-${tag}">${tag.toUpperCase()}</span><span>${esc(ev.msg || "")}</span>`;
+  c.appendChild(div); c.scrollTop = c.scrollHeight;
+}
+
+function openCompareResult(base, labels) {
+  showView("cmpResult");
+  $("#cmp_title").textContent = host(base);
+  $("#cmp_sub").textContent = base + "  ·  " + labels.length + " identit" + (labels.length === 1 ? "y" : "ies");
+  $("#cmp_actions").innerHTML = "";
+  $("#cmpConsole").innerHTML = "";
+  state.cmpRows = []; state.cmpIdentities = labels; state.cmpBase = base;
+  renderCompareTable();
+}
+
+// divergence signature: read access + create access (mirrors backend _cell_sig)
+const cellSig = (cell) => `${(cell || {}).access}|${(cell || {}).create || ""}`;
+function accessPill(cell) {
+  cell = cell || {};
+  const { access, count, create, attrs } = cell;
+  const cr = create === "allowed" ? ` <span class="wtag yes" title="create access: allowed (non-committing probe)">+C</span>`
+           : create === "denied" ? ` <span class="wtag no" title="create access: denied">−C</span>`
+           : create === "err" ? ` <span class="wtag err" title="create probe errored">?C</span>` : "";
+  const at = attrs ? ` <span class="atag" title="readable attributes: ${esc(attrs.join(", ") || "none")}">${attrs.length}a</span>` : "";
+  if (access === "no-session") return `<td><span class="pill deny" title="session failed for this identity">no session</span></td>`;
+  if (access === "denied") return `<td><span class="pill deny">denied</span>${cr}</td>`;
+  if (access === "empty") return `<td><span class="pill empty">empty</span>${at}${cr}</td>`;
+  if (access === "read") return `<td><span class="pill read">READ(${count})</span>${at}${cr}</td>`;
+  return `<td><span class="muted">—</span></td>`;
+}
+
+function renderCompareTable() {
+  const el = $("#cmpMatrix"); if (!el) return;
+  const labels = state.cmpIdentities || [];
+  const rows = state.cmpRows || [];
+  $("#cmp_actions").innerHTML = state.activeCompare
+    ? `<a class="btn tiny" href="/api/compares/${state.activeCompare}/export.xlsx">⬇ Export .xlsx</a>` : "";
+  if (!labels.length) { el.innerHTML = `<div class="empty-state">Configure identities and run a compare.</div>`; return; }
+  if (!rows.length) { el.innerHTML = `<div class="empty-state">Running…</div>`; return; }
+  const deep = rows.some(r => labels.some(l => (r.results[l] || {}).attrs));
+  const probe = rows.some(r => labels.some(l => (r.results[l] || {}).create));
+  const thead = `<tr><th>Entity</th>${labels.map(l => `<th>${esc(l)}</th>`).join("")}</tr>`;
+  const body = rows.map(r => {
+    const sigs = labels.map(l => r.results[l]).filter(c => c && c.access !== "no-session").map(cellSig);
+    const flagged = new Set(sigs).size > 1;
+    const cells = labels.map(l => accessPill(r.results[l])).join("");
+    return `<tr class="${flagged ? "flagged" : ""}"><td>${esc(r.entity)}${flagged ? ` <span class="pill over" title="access differs across identities">&Delta;</span>` : ""}</td>${cells}</tr>`;
+  }).join("");
+  const legend = [`&Delta; = access differs across identities`,
+                  deep ? `<b>Na</b> = # readable attributes (hover)` : "",
+                  probe ? `<b>+C/−C</b> = create access allowed/denied` : ""].filter(Boolean).join(" &nbsp;·&nbsp; ");
+  el.innerHTML = `<div class="card"><h3 style="margin-bottom:10px">Access matrix <span class="sub">${legend}</span></h3>
+    <div style="overflow-x:auto"><table class="tbl"><thead>${thead}</thead><tbody>${body}</tbody></table></div></div>`;
+}
+
+async function loadCompares() {
+  const cs = await api("/api/compares").catch(() => []);
+  $("#compareList").innerHTML = cs.length ? cs.map(c => {
+    const b = c.status === "running" ? `<span class="badge run">run</span>`
+      : c.status === "error" ? `<span class="badge gray">err</span>` : `<span class="badge ok">✓</span>`;
+    return `<div class="list-item" data-id="${c.id}">
+      <div class="li-top"><span class="li-host">${esc(host(c.base_url))}</span>${b}</div>
+      <div class="li-meta"><span>#${c.id} · ${c.identities_n} identit${c.identities_n === 1 ? "y" : "ies"}</span><span>${fmtTime(c.started).split(",")[1] || ""}</span></div>
+    </div>`;
+  }).join("") : `<div class="muted" style="padding:4px">No compares yet.</div>`;
+  $$("#compareList .list-item").forEach(el => el.onclick = () => openCompare(+el.dataset.id, el));
+}
+
+async function openCompare(id, el) {
+  $$("#compareList .list-item").forEach(e => e.classList.remove("active")); el?.classList.add("active");
+  const c = await api(`/api/compares/${id}`);
+  state.activeCompare = id;
+  const labels = ((c.result && c.result.identities) || c.identities || []).map(i => i.label);
+  openCompareResult(c.base_url, labels);
+  (c.log || []).forEach(appendCompareLog);
+  state.cmpRows = (c.result && c.result.rows) || [];
+  if (c.status === "running") streamCompare(id, false);
+  renderCompareTable();
 }
