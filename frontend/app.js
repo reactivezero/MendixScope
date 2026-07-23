@@ -55,24 +55,21 @@ window.addEventListener("DOMContentLoaded", () => {
   $("#newCompareBtn").onclick = () => { showView("cmpForm"); ensureIdentityRows(); };
   $("#addIdentityBtn").onclick = () => addIdentityRow();
   $("#cmpRunBtn").onclick = runCompare;
-  $$(".tab").forEach(t => t.onclick = () => switchTab(t.dataset.tab));
+  $$("#tabs .tab").forEach(t => t.onclick = () => switchTab(t.dataset.tab));
+  $$("#cmpViewTabs .tab").forEach(t => t.onclick = () => switchCmpView(t.dataset.cview));
   $("#execClose").onclick = () => $("#execModal").hidden = true;
   $("#ex_armed").onchange = (e) => $("#ex_run").disabled = !e.target.checked;
   $("#ex_run").onclick = runExec;
+  $("#reauthClose").onclick = () => $("#reauthModal").hidden = true;
+  $("#ra_run").onclick = runReauth;
 
   state.proxy = localStorage.getItem("mx_proxy") || "";
-  $("#g_proxy").value = state.proxy;
-  $("#g_proxy").addEventListener("change", () => {
-    state.proxy = $("#g_proxy").value.trim();
-    localStorage.setItem("mx_proxy", state.proxy);
-  });
-
   state.delayMs = Math.max(0, +(localStorage.getItem("mx_delay") || 0) || 0);
+  $("#g_proxy").value = state.proxy;
   $("#g_delay").value = state.delayMs || "";
-  $("#g_delay").addEventListener("change", () => {
-    state.delayMs = Math.max(0, +$("#g_delay").value || 0);
-    localStorage.setItem("mx_delay", state.delayMs);
-  });
+  $("#saveProxyBtn").onclick = () => saveTransport(true);
+  $("#g_proxy").addEventListener("change", () => saveTransport(false));
+  $("#g_delay").addEventListener("change", () => saveTransport(false));
 
   $("#ex_loadcands").onclick = loadExecCandidates;
   $("#ex_applyto").onchange = () => { $("#ex_candbox").hidden = $("#ex_applyto").value !== "selection"; };
@@ -84,6 +81,24 @@ window.addEventListener("DOMContentLoaded", () => {
 async function health() {
   try { await api("/api/health"); $("#healthDot").className = "dot up"; $("#healthText").textContent = "online"; }
   catch { $("#healthDot").className = "dot down"; $("#healthText").textContent = "offline"; }
+}
+
+// persist the sidebar transport settings (proxy + request delay) to localStorage.
+// change-on-blur keeps them in sync; the explicit Save button confirms + normalizes.
+function saveTransport(announce) {
+  state.proxy = $("#g_proxy").value.trim();
+  state.delayMs = Math.max(0, +$("#g_delay").value || 0);
+  localStorage.setItem("mx_proxy", state.proxy);
+  localStorage.setItem("mx_delay", state.delayMs);
+  $("#g_proxy").value = state.proxy;
+  $("#g_delay").value = state.delayMs || "";
+  if (announce) {
+    const el = $("#proxySaved");
+    el.textContent = (state.proxy || state.delayMs) ? "saved ✓" : "cleared ✓";
+    el.classList.add("saved-flash");
+    clearTimeout(state._savedT);
+    state._savedT = setTimeout(() => { el.textContent = ""; el.classList.remove("saved-flash"); }, 2200);
+  }
 }
 
 /* ───────────────────────── sidebar ───────────────────────── */
@@ -211,9 +226,11 @@ function renderAll() {
 
 function updateScanActions() {
   const el = $("#r_actions"); if (!el) return;
-  el.innerHTML = state.activeScan
-    ? `<a class="btn tiny" href="/api/scans/${state.activeScan}/export/report.xlsx" title="full assessment as Excel">⬇ Full report .xlsx</a>`
-    : "";
+  if (!state.activeScan) { el.innerHTML = ""; return; }
+  el.innerHTML =
+    `<button class="btn tiny" id="reauthBtn" type="button" title="refresh the live session after a cooldown / reopened scan">⟳ Re-authenticate</button>` +
+    `<a class="btn tiny" href="/api/scans/${state.activeScan}/export/report.xlsx" title="full assessment as Excel">⬇ Full report .xlsx</a>`;
+  $("#reauthBtn").onclick = openReauth;
 }
 function renderTab(key) {
   if (["services","odata_meta"].includes(key)) renderServices();
@@ -578,6 +595,48 @@ async function runExec() {
   $("#ex_run").disabled = false;
 }
 
+/* ───────────────────────── re-authenticate ───────────────────────── */
+// Refresh the live-session credentials for this scan's tools. Reopening a saved
+// scan drops the password, and a long throttle/cooldown lapses the server session;
+// this re-supplies auth and confirms a fresh session against the target.
+function openReauth() {
+  if (!/^https?:\/\//.test(state.base || "")) return;
+  $("#ra_user").value = state.user || "";
+  $("#ra_pass").value = state.pass || "";
+  $("#ra_cookie").value = state.cookie || "";
+  $("#ra_headers").value = state.headers
+    ? Object.entries(state.headers).map(([k, v]) => `${k}: ${v}`).join("\n") : "";
+  $("#ra_state").textContent = "";
+  $("#reauthModal").hidden = false;
+}
+
+async function runReauth() {
+  if (!/^https?:\/\//.test(state.base || "")) { $("#ra_state").textContent = "no target — open or run a scan first"; return; }
+  const user = $("#ra_user").value.trim();
+  const pass = $("#ra_pass").value;
+  const cookie = $("#ra_cookie").value.trim();
+  const headers = parseHeaders($("#ra_headers").value);
+  $("#ra_run").disabled = true; $("#ra_state").innerHTML = `<span class="spin"></span> re-authenticating…`;
+  try {
+    const r = await api("/api/live/reauth", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base_url: state.base, username: user || null, password: pass || null,
+                             cookie: cookie || null, headers: headers || null,
+                             proxy: state.proxy || null, delay: delaySec() }) });
+    if (r.ok) {
+      // adopt the refreshed auth for every subsequent live call (retrieve / execute / candidates)
+      state.user = user; state.pass = pass; state.cookie = cookie; state.headers = headers;
+      $("#ra_state").innerHTML = `<span style="color:var(--ok)">✓ ${esc(r.msg)}</span>`;
+      setTimeout(() => { $("#reauthModal").hidden = true; }, 1300);
+    } else {
+      $("#ra_state").innerHTML = `<span style="color:var(--flag)">✗ ${esc(r.msg || "session not established")}</span>`;
+    }
+  } catch (e) {
+    $("#ra_state").innerHTML = `<span style="color:var(--flag)">error: ${esc(e.message)}</span>`;
+  } finally {
+    $("#ra_run").disabled = false;
+  }
+}
+
 /* ───────────────────────── access compare ───────────────────────── */
 function addIdentityRow(label = "", user = "", pass = "") {
   const div = document.createElement("div");
@@ -622,7 +681,7 @@ function collectIdentities() {
 async function runCompare() {
   const base = $("#c_base").value.trim();
   if (!/^https?:\/\//.test(base)) { alert("Target must start with http:// or https://"); return; }
-  const entitiesRaw = $("#c_entities").value.trim();
+  const entitiesRaw = $("#cmp_entities").value.trim();
   const entities = entitiesRaw ? entitiesRaw.split(/[\s,]+/).filter(Boolean) : null;
   const identities = collectIdentities();
   if (!identities.length) { alert("Add at least one identity to compare"); return; }
@@ -656,6 +715,7 @@ function streamCompare(id, live) {
       $("#cmpRunBtn").disabled = false; $("#cmpState").textContent = "";
       if (ev.rows) state.cmpRows = ev.rows;
       renderCompareTable();
+      loadCompareReport(id);
       if (live) loadCompares();
     }
   };
@@ -677,6 +737,9 @@ function openCompareResult(base, labels) {
   $("#cmp_sub").textContent = base + "  ·  " + labels.length + " identit" + (labels.length === 1 ? "y" : "ies");
   $("#cmp_actions").innerHTML = "";
   $("#cmpConsole").innerHTML = "";
+  $("#cmpReport").innerHTML = ""; $("#cmpReport").style.display = "none";
+  $("#cmpMatrix").style.display = "";
+  $("#cmpViewTabs").hidden = true;
   state.cmpRows = []; state.cmpIdentities = labels; state.cmpBase = base;
   renderCompareTable();
 }
@@ -702,7 +765,7 @@ function renderCompareTable() {
   const labels = state.cmpIdentities || [];
   const rows = state.cmpRows || [];
   $("#cmp_actions").innerHTML = state.activeCompare
-    ? `<a class="btn tiny" href="/api/compares/${state.activeCompare}/export.xlsx">⬇ Export .xlsx</a>` : "";
+    ? `<a class="btn tiny" href="/api/compares/${state.activeCompare}/export.xlsx" title="matrix + role report + findings">⬇ Export .xlsx</a>` : "";
   if (!labels.length) { el.innerHTML = `<div class="empty-state">Configure identities and run a compare.</div>`; return; }
   if (!rows.length) { el.innerHTML = `<div class="empty-state">Running…</div>`; return; }
   const deep = rows.some(r => labels.some(l => (r.results[l] || {}).attrs));
@@ -719,6 +782,93 @@ function renderCompareTable() {
                   probe ? `<b>+C/−C</b> = create access allowed/denied` : ""].filter(Boolean).join(" &nbsp;·&nbsp; ");
   el.innerHTML = `<div class="card"><h3 style="margin-bottom:10px">Access matrix <span class="sub">${legend}</span></h3>
     <div style="overflow-x:auto"><table class="tbl"><thead>${thead}</thead><tbody>${body}</tbody></table></div></div>`;
+}
+
+/* ───────────── access-compare role-difference report ───────────── */
+function switchCmpView(view) {
+  $$("#cmpViewTabs .tab").forEach(t => t.classList.toggle("active", t.dataset.cview === view));
+  $("#cmpReport").style.display = view === "report" ? "" : "none";
+  $("#cmpMatrix").style.display = view === "matrix" ? "" : "none";
+}
+
+// Fetch + render the server-computed role-difference report. Retries briefly because
+// a just-finished live compare is persisted a beat after the stream's "done" event.
+async function loadCompareReport(id, tries = 6) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const rep = await api(`/api/compares/${id}/report`);
+      // entities_compared>0 means the result rows are persisted (a live compare persists a
+      // beat after the stream 'done'); role_profiles alone is non-empty even before that.
+      if (rep.meta && rep.meta.entities_compared) { renderCompareReport(rep); switchCmpView("report"); return true; }
+    } catch { /* not persisted yet — retry */ }
+    await new Promise(r => setTimeout(r, 400));
+  }
+  renderCompareReport(null);
+  return false;
+}
+
+function renderCompareReport(rep) {
+  const el = $("#cmpReport"); if (!el) return;
+  if (!rep || !(rep.role_profiles || []).length) {
+    el.innerHTML = ""; $("#cmpViewTabs").hidden = true; $("#cmpMatrix").style.display = ""; return;
+  }
+  $("#cmpViewTabs").hidden = false;
+  const p = rep.posture || {}, prof = rep.role_profiles || [];
+  const active = prof.filter(r => !r.no_session);
+  const highs = (rep.findings || []).filter(f => f.severity === "critical" || f.severity === "high").length;
+
+  // posture banner + at-a-glance stats
+  let h = `<div class="posture"><b>${esc(p.headline || "")}</b>
+    <div class="rp-stats">
+      <span class="rp-stat">roles <b>${active.length}</b></span>
+      <span class="rp-stat">entities <b>${rep.meta.entities_compared}</b></span>
+      <span class="rp-stat ${(p.guest_sensitive_data || []).length ? "warn" : (p.guest_permits_n ? "" : "ok")}">anon granted <b>${p.guest_permits_n || 0}</b></span>
+      <span class="rp-stat ${p.monotonic ? "ok" : "warn"}">hierarchy <b>${p.monotonic ? "clean" : "broken"}</b></span>
+      <span class="rp-stat ${highs ? "warn" : "ok"}">high findings <b>${highs}</b></span>
+    </div></div>`;
+
+  // findings (reuse the finding styling)
+  const findings = rep.findings || [];
+  h += card(`Authorization findings <span class="sub">${findings.length}</span>`,
+    findings.length ? findings.map(f => `
+      <div class="finding ${f.severity}"><div class="sv">${f.severity}</div>
+      <div><div class="ft">${esc(f.title)}</div>${f.detail ? `<div class="fd">${esc(f.detail)}</div>` : ""}</div></div>`).join("")
+      : `<div class="muted">No authorization findings across these identities.</div>`);
+
+  // per-role reach profile — "Granted" = passes the read rule (read|empty); "With data" = returns rows
+  h += card(`Per-role reach <span class="sub">Granted = passes the read rule; With data = returns rows</span>`,
+    tbl(["#", "Role", "Granted", "With data", "Objects", "Sensitive", "Create", "Exclusive"],
+    prof.map(r => [
+      `<span class="rank-badge">${r.rank + 1}</span>`,
+      esc(r.label) + (r.username ? "" : ` <span class="pill empty">guest</span>`) + (r.no_session ? ` <span class="pill deny">no session</span>` : ""),
+      r.permitted_n, r.with_data_n, (r.total_objects || 0).toLocaleString(),
+      r.sensitive_permitted.length ? `<span class="pill over" title="${esc(r.sensitive_permitted.join(', '))}">${r.sensitive_permitted.length}</span>` : "0",
+      r.create.length ? `<span class="pill over">${r.create.length}</span>` : "0",
+      r.exclusive.length ? `<span class="pill read" title="${esc(r.exclusive.join(', '))}">${r.exclusive.length}</span>` : "0",
+    ])));
+
+  // pairwise role differences — permission grants (authoritative), with a data-only note
+  const pairs = rep.pairwise_diffs || [];
+  const chips = (list, sens) => list.length
+    ? list.slice(0, 60).map(e => `<span class="echip ${(sens || []).includes(e) ? "sens" : ""}">${esc(e)}</span>`).join("")
+      + (list.length > 60 ? ` <span class="muted">+${list.length - 60} more</span>` : "")
+    : `<span class="none">— none —</span>`;
+  if (pairs.length) {
+    h += card(`Pairwise role differences <span class="sub">read-rule grants · sensitive in red</span>`, pairs.map(d => {
+      const dataOnly = (d.data_only_a || []).length + (d.data_only_b || []).length;
+      let inner = "";
+      if (d.permission_identical) {
+        inner += `<div class="ph"><b>${esc(d.a)}</b> and <b>${esc(d.b)}</b> have <b>identical read permissions</b> <span class="muted">(${d.shared_permitted} entities)</span></div>`;
+      } else {
+        inner += `<div class="ph"><b>${esc(d.a)}</b> <span class="arrow">▸</span> granted read that <b>${esc(d.b)}</b> is denied <span class="muted">(${d.a_only.length})</span></div><div>${chips(d.a_only, d.a_only_sensitive)}</div>`;
+        if (d.b_only.length) inner += `<div class="ph" style="margin-top:8px"><b>${esc(d.b)}</b> <span class="arrow">▸</span> granted read that <b>${esc(d.a)}</b> is denied <span class="muted">(${d.b_only.length})</span></div><div>${chips(d.b_only, d.b_only_sensitive)}</div>`;
+      }
+      if (dataOnly) inner += `<div class="muted" style="margin-top:6px;font-size:11.5px">+ ${dataOnly} entit${dataOnly === 1 ? "y" : "ies"} same permission, different data populated (see matrix)</div>`;
+      return `<div class="pair">${inner}</div>`;
+    }).join(""));
+  }
+
+  el.innerHTML = h;
 }
 
 async function loadCompares() {
@@ -744,4 +894,5 @@ async function openCompare(id, el) {
   state.cmpRows = (c.result && c.result.rows) || [];
   if (c.status === "running") streamCompare(id, false);
   renderCompareTable();
+  if (c.status !== "running") loadCompareReport(id);
 }

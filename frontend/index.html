@@ -31,6 +31,10 @@
       <input id="g_proxy" class="proxy-input" type="text" placeholder="http://127.0.0.1:8080 · socks5://…" autocomplete="off" />
       <div class="side-head" style="margin-top:9px">Request delay <i>(ms · throttle all requests)</i></div>
       <input id="g_delay" class="proxy-input" type="number" min="0" step="50" placeholder="0" autocomplete="off" />
+      <div class="proxy-save-row">
+        <button class="btn tiny" id="saveProxyBtn" type="button">Save transport</button>
+        <span id="proxySaved" class="muted"></span>
+      </div>
     </div>
 
     <div class="side-section">
@@ -142,7 +146,7 @@
         <label class="fld wide"><span>Target base URL</span>
           <input id="c_base" type="text" placeholder="https://app.example.com" autocomplete="off" /></label>
         <label class="fld wide"><span>Entities <i>(one per line or space-sep · blank = built-in defaults)</i></span>
-          <textarea id="c_entities" rows="3" spellcheck="false" placeholder="System.User&#10;Administration.Account&#10;MyModule.Order"></textarea></label>
+          <textarea id="cmp_entities" rows="3" spellcheck="false" placeholder="System.User&#10;Administration.Account&#10;MyModule.Order"></textarea></label>
         <label class="fld chk"><input id="c_deep" type="checkbox" /><span>Deep — per-attribute access</span></label>
         <label class="fld chk"><input id="c_probe" type="checkbox" /><span>Probe create access <i>(non-committing)</i></span></label>
       </div>
@@ -164,8 +168,13 @@
         </div>
         <div id="cmp_actions"></div>
       </div>
+      <nav class="tabs cmp-tabs" id="cmpViewTabs" hidden>
+        <button class="tab active" data-cview="report">📋 Role report</button>
+        <button class="tab" data-cview="matrix">▦ Access matrix</button>
+      </nav>
       <div class="tabwrap">
         <div id="cmpConsole" class="console" style="margin-bottom:12px"></div>
+        <div id="cmpReport"></div>
         <div id="cmpMatrix"></div>
       </div>
     </section>
@@ -200,6 +209,30 @@
         <span id="ex_state" class="muted"></span>
       </div>
       <pre id="ex_out" class="raw" hidden></pre>
+    </div>
+  </div>
+</div>
+
+<!-- re-authenticate / refresh live session modal -->
+<div class="modal-bg" id="reauthModal" hidden>
+  <div class="modal">
+    <div class="modal-head"><h3>Re-authenticate</h3><button class="x" id="reauthClose">✕</button></div>
+    <div class="modal-body">
+      <p class="muted" style="margin:0">Refresh the live session for the tools on this scan (entity retrieve, microflow
+        execute, guid suggestions). Use after a long throttle/cooldown lapses the session, or after reopening a
+        saved scan (which drops the password). Leave everything blank to fall back to a guest session.</p>
+      <label class="fld wide"><span>Username <i>(blank = guest)</i></span>
+        <input id="ra_user" type="text" autocomplete="off" placeholder="anonymous if blank" /></label>
+      <label class="fld wide"><span>Password</span>
+        <input id="ra_pass" type="password" autocomplete="off" /></label>
+      <label class="fld wide"><span>Session cookie <i>(optional · SSO / auth-proxy)</i></span>
+        <input id="ra_cookie" type="text" autocomplete="off" placeholder="XASSESSIONID=…; XASID=…" /></label>
+      <label class="fld wide"><span>Custom headers <i>(optional · one per line — Name: value)</i></span>
+        <textarea id="ra_headers" rows="2" spellcheck="false" placeholder="Authorization: Bearer …"></textarea></label>
+      <div class="modal-actions">
+        <button class="btn btn-primary" id="ra_run">⟳ Re-authenticate &amp; test</button>
+        <span id="ra_state" class="muted"></span>
+      </div>
     </div>
   </div>
 </div>

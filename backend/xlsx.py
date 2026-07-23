@@ -15,6 +15,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from .compare_report import build_compare_report
+
 HEADER_FILL = PatternFill("solid", fgColor="1A212C")
 HEADER_FONT = Font(bold=True, color="FFFFFF")
 FILLS = {
@@ -338,15 +340,83 @@ def build_compare_workbook(compare: dict) -> io.BytesIO:
         at.freeze_panes = "A2"
         _autosize(at)
 
+    # --- Role-difference report sheets (per-role reach, pairwise deltas, findings) --- #
+    report = build_compare_report(compare)
+    _add_report_sheets(wb, report)
+
     meta = wb.create_sheet("Compare info")
+    posture = report.get("posture") or {}
+    sev_counts = {}
+    for f in report.get("findings") or []:
+        sev_counts[f["severity"]] = sev_counts.get(f["severity"], 0) + 1
     for k, v in (("Target", compare.get("base_url")), ("Compare ID", compare.get("id")),
                  ("Identities", ", ".join(labels)),
                  ("Entities compared", len(rows)), ("Divergent entities", n_div),
-                 ("Started", _fmt_epoch(compare.get("started")))):
-        meta.append([k, v])
+                 ("Started", _fmt_epoch(compare.get("started"))),
+                 ("", ""),
+                 ("Summary", posture.get("headline")),
+                 ("Clean permission hierarchy", posture.get("monotonic")),
+                 ("Anonymous entities granted", posture.get("guest_permits_n")),
+                 ("Anonymous reads sensitive data", ", ".join(posture.get("guest_sensitive_data") or []) or "none"),
+                 ("Permission-divergent entities", posture.get("permission_divergent_entities")),
+                 ("Findings — high+", sev_counts.get("critical", 0) + sev_counts.get("high", 0))):
+        meta.append([k, "" if v is None else v])
     _autosize(meta)
 
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
     return buf
+
+
+def _cap(items, n=30):
+    items = list(items or [])
+    if len(items) <= n:
+        return ", ".join(items)
+    return ", ".join(items[:n]) + f" … (+{len(items) - n} more)"
+
+
+def _add_report_sheets(wb, report: dict):
+    """Role summary, pairwise Role differences, and a Findings sheet from build_compare_report."""
+    # --- Role summary --- #
+    rs = wb.create_sheet("Role summary")
+    _header_row(rs, ["Rank", "Identity", "Username", "Permitted (read rule)", "With data",
+                     "Empty", "Denied", "Total objects", "Sensitive granted", "Create",
+                     "Exclusive", "Session"])
+    for p in report.get("role_profiles") or []:
+        rs.append([p["rank"] + 1, p["label"], p.get("username") or "(guest)",
+                   p["permitted_n"], p["with_data_n"], p["empty_n"], p["denied_n"],
+                   p["total_objects"], len(p["sensitive_permitted"]), len(p["create"]),
+                   len(p["exclusive"]), "no session" if p["no_session"] else "ok"])
+    rs.freeze_panes = "A2"
+    _autosize(rs)
+
+    # --- Role differences (pairwise permission grants) --- #
+    rd = wb.create_sheet("Role differences")
+    _header_row(rd, ["Role A", "Role B", "Permission identical?", "A granted (B denied)",
+                     "…sensitive", "B granted (A denied)", "…sensitive",
+                     "Data-only diff (same grant)", "Shared grants"])
+    for pw in report.get("pairwise_diffs") or []:
+        data_only = _cap(sorted(set(pw.get("data_only_a") or []) | set(pw.get("data_only_b") or [])))
+        rd.append([pw["a"], pw["b"], "identical" if pw.get("permission_identical") else "differs",
+                   _cap(pw["a_only"]), _cap(pw["a_only_sensitive"]),
+                   _cap(pw["b_only"]), _cap(pw["b_only_sensitive"]),
+                   data_only, pw.get("shared_permitted")])
+    if not (report.get("pairwise_diffs")):
+        rd.append(["(identities have identical permission reach)"])
+    rd.freeze_panes = "A2"
+    _autosize(rd)
+
+    # --- Findings --- #
+    fs = wb.create_sheet("Report findings")
+    _header_row(fs, ["Severity", "Finding", "Detail", "Entities", "Identities"])
+    for f in report.get("findings") or []:
+        fs.append([f["severity"], f["title"], f["detail"],
+                   _cap(f.get("entities")), ", ".join(f.get("identities") or [])])
+        fill = SEV_FILL.get(f["severity"])
+        if fill:
+            fs.cell(row=fs.max_row, column=1).fill = fill
+    if not (report.get("findings")):
+        fs.append(["info", "No findings", "", "", ""])
+    fs.freeze_panes = "A2"
+    _autosize(fs)

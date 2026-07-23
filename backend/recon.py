@@ -953,6 +953,35 @@ async def retrieve_candidates(base, entity, amount=25, user=None, pw=None,
                     "objects": objs, "body": None if objs else body}
 
 
+async def verify_session(base, user=None, pw=None, proxy=None, cookie=None, headers=None, delay=0):
+    """Establish a fresh live session (credentials / cookie-header / guest) and report it.
+
+    Backs the "Re-authenticate" control: after a long throttle/cooldown a Mendix
+    session lapses server-side, and reopening a saved scan drops the password from
+    the live context. This re-logs-in (or re-validates the supplied cookie/header)
+    and returns the identity + role list so the operator sees the refresh worked.
+    """
+    base = base.rstrip("/")
+    throttle = Throttle(delay)
+    eng = _live_engine(base, user, pw, proxy, cookie, headers, throttle)
+    if user:
+        kind = "credentials"
+        sess = await eng.establish_session(user, pw)
+    elif cookie or headers:
+        kind = "cookie/header"
+        sess = await eng.header_session()
+    else:
+        kind = "guest"
+        sess = await eng.guest_session()
+    if not sess:
+        return {"ok": False, "kind": kind, "roles": None,
+                "msg": "session not established — check credentials / that the cookie is still valid"}
+    _cookies, csrf, boot = sess
+    roles = (boot or {}).get("roles") or []
+    return {"ok": True, "kind": kind, "roles": roles, "csrf": bool(csrf),
+            "msg": f"{kind} session established" + (f" (roles: {', '.join(roles)})" if roles else "")}
+
+
 async def _matrix_read(client, base, entity, cookies, csrf, req_headers, boot, deep, probe_create):
     """One entity's access for one identity: read count, optional attr set + create probe."""
     hdrs = {"Content-Type": "application/json", "X-Csrf-Token": csrf, **req_headers}

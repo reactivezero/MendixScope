@@ -21,10 +21,11 @@ from pydantic import BaseModel
 from . import db
 from . import recon
 from .recon import (MendixRecon, execute_microflow, retrieve_xpath, retrieve_candidates,
-                    bruteforce_debugger_stream, DEBUGGER_PWDS,
+                    bruteforce_debugger_stream, DEBUGGER_PWDS, verify_session,
                     access_matrix_stream, DEFAULT_ENTITIES)
 from .xlsx import build_entities_workbook, build_compare_workbook, build_scan_report_workbook
 from .diffing import build_scan_diff
+from .compare_report import build_compare_report
 
 FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend")
 
@@ -107,6 +108,16 @@ class CandidatesReq(BaseModel):
     proxy: str | None = None
     cookie: str | None = None
     headers: dict | None = None
+    delay: float | None = None
+
+
+class ReauthReq(BaseModel):
+    base_url: str
+    username: str | None = None
+    password: str | None = None
+    cookie: str | None = None
+    headers: dict | None = None
+    proxy: str | None = None
     delay: float | None = None
 
 
@@ -267,6 +278,21 @@ async def live_retrieve(req: RetrieveReq):
                                     cookie=req.cookie, headers=req.headers, delay=req.delay or 0)
     except Exception as ex:
         raise HTTPException(502, f"retrieve failed: {ex}")
+
+
+@app.post("/api/live/reauth")
+async def live_reauth(req: ReauthReq):
+    """Re-establish a live session (login / cookie / guest) and report roles — the
+    'Re-authenticate' control after a session lapses on a long cooldown."""
+    base = req.base_url.strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        raise HTTPException(400, "base_url must start with http:// or https://")
+    proxy = _clean_proxy(req.proxy)
+    try:
+        return await verify_session(base, req.username, req.password, proxy,
+                                    cookie=req.cookie, headers=req.headers, delay=req.delay or 0)
+    except Exception as ex:
+        raise HTTPException(502, f"reauth failed: {ex}")
 
 
 @app.post("/api/live/candidates")
@@ -435,6 +461,15 @@ async def export_scan_report(scan_id: int):
     return StreamingResponse(
         buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="mendixscope_report_{scan_id}.xlsx"'})
+
+
+@app.get("/api/compares/{compare_id}/report")
+async def compare_report(compare_id: int):
+    """Role-difference analysis of a compare: per-role reach, pairwise deltas, findings."""
+    c = db.get_compare(compare_id)
+    if not c:
+        raise HTTPException(404, "compare not found")
+    return build_compare_report(c)
 
 
 @app.get("/api/compares/{compare_id}/export.xlsx")
